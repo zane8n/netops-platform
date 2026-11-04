@@ -1,7 +1,7 @@
 # Example network map (documentation names and addresses only).
-# Copy into place with:  netrune map import examples/maps/network-map.example.txt --dry-run
-# The format is explained at the top of the file 'netrune map init' writes,
-# and in the handbook, section 21B.
+# Copy into place with:  netrune topology import examples/maps/network-map.example.txt --dry-run
+# The format is explained at the top of the file 'netrune topology init' writes,
+# and in the handbook, section 12A.
 
 [Server room]
 SITE-A-CORE-01  192.0.2.1  model=C9500-24Y4C

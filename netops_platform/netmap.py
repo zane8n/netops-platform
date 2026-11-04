@@ -15,7 +15,8 @@ module keeps the two apart and compares them:
   that the map does not;
 - ``plan_update``/``plan_merge`` turn discoveries (or an imported map) into
   edits, and ``apply_edits`` writes them into the operator's file without
-  disturbing their layout, order, or comments. Nothing is ever removed.
+  disturbing their layout, order, or comments. Nothing is deleted: a
+  retired device or a moved cable's old line is commented out, with why.
 
 No database access here: map_cli.py gathers the evidence and owns the guarded
 preview/backup/apply/verify/audit lifecycle (ADR 0005) around writes.
@@ -31,6 +32,7 @@ import io
 import ipaddress
 import re
 import shlex
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -87,11 +89,18 @@ _AP_NAME = re.compile(r"(?i)(?:^|[-_\s])(?:w?ap)[-_]?\d+$|ap\d+$|(?:^|[-_\s])ap(
 _SEP_NAME = re.compile(r"(?i)^sep([0-9a-f]{12})$")
 _RANGE = re.compile(r"^(.*?)(\d+)-(\d+)$")
 
-STATUS_ORDER = ("DIFFERENT", "NOT SEEN", "NO MATCH", "NOT ON MAP", "STALE", "UNKNOWN", "INFO", "OK")
+STATUS_ORDER = ("RETIRE", "REPLACED", "RENAMED", "MOVED", "DIFFERENT", "NOT SEEN", "NO MATCH", "NOT ON MAP",
+                "OFFLINE", "STALE", "UNKNOWN", "INFO", "OK")
 # What a weekly run should raise: the map and the network disagree about
-# something the map claims. UNKNOWN (no evidence either way) and an unmapped
-# neighbour (the map may cover only part of the site) are information.
-ATTENTION_STATUSES = ("DIFFERENT", "NOT SEEN", "NO MATCH", "NOT ON MAP")
+# something the map claims, or the update has a decision to apply. OFFLINE is
+# shown (red, as everywhere) but the health check already raises it;
+# UNKNOWN (no evidence either way) and an unmapped neighbour (the map may
+# cover only part of the site) are information.
+ATTENTION_STATUSES = ("RETIRE", "REPLACED", "RENAMED", "MOVED", "DIFFERENT", "NOT SEEN", "NO MATCH", "NOT ON MAP")
+# A device offline this long comes off the map: the limit after which the
+# Excel sync treats a device as stale (excel.STALE_AFTER_DAYS) and the
+# attention queue drops an identity question (continuity_attention_ttl_days).
+RETIRE_AFTER_DAYS = 30
 
 
 def today() -> str:
@@ -273,9 +282,11 @@ class NetMap:
 TEMPLATE = """\
 # Netrune network map -- your picture of the network, checked against it.
 #
-#   netrune map check     compare this map with what Netrune discovered
-#   netrune map update    write discoveries back in (preview first, --confirm)
-#   netrune map edit      open this file in your editor and validate it
+#   netrune topology check     compare this map with what Netrune discovered
+#   netrune topology update    write moves, replacements, retirements, and
+#                              discoveries back in (preview first, --confirm)
+#   netrune topology show SW   one switch port by port: map and network
+#   netrune topology edit      open this file in your editor and validate it
 #
 # A device is a line starting at the left margin:
 #     NAME  [kind]  [IP]  [model=..] [serial=..] [mac=..]  [@location]
@@ -291,8 +302,10 @@ TEMPLATE = """\
 #
 # A link on its own line works too:   SW-A Gi1/0/49 -> SW-B Te1/1/1
 # [Building or room]  on its own line sets @location for the devices below it.
-# Everything after # is a comment. Netrune never deletes your lines; what it
-# adds is marked with a "# netrune <date>" comment.
+# Everything after # is a comment. What Netrune adds or changes is marked
+# with a "# netrune <date>" comment. A device offline longer than 30 days is
+# moved, commented out, to a "Retired" section at the end (delete the leading
+# '# ' to put it back); a moved cable's old line is commented out the same way.
 """
 
 
@@ -596,7 +609,7 @@ def read_any(path: Path, *, sheet: str = "") -> NetMap:
     if suffix in {".vsd", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg"}:
         raise MapError(f"{path.name}: a {suffix} picture has no machine-readable links. Save the drawing as .vsdx or "
                        ".drawio, export its links as CSV, or have it transcribed into the map's text format "
-                       "(netrune map init writes a template).")
+                       "(netrune topology init writes a template).")
     return parse_map(path.read_text(encoding="utf-8", errors="replace"))
 
 
@@ -1162,9 +1175,20 @@ class CheckResult:
 
 
 def _finding(status: str, kind: str, subject: str, map_says: str, network: str, hint: str = "",
-             line: int = -1, switch: str = "") -> Dict[str, Any]:
+             line: int = -1, switch: str = "", fix: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {"status": status, "kind": kind, "subject": subject, "map": map_says, "network": network,
-            "hint": hint, "line": line + 1 if line >= 0 else None, "switch": switch}
+            "hint": hint, "line": line + 1 if line >= 0 else None, "switch": switch, "fix": fix}
+
+
+def _colon_mac(value: Any) -> str:
+    key = mac_key(value)
+    return ":".join(key[i:i + 2] for i in range(0, 12, 2)) if key else ""
+
+
+def _real_name(value: Any) -> bool:
+    """A name worth writing on a map: not a MAC, an address, or a placeholder."""
+    text = str(value or "").strip()
+    return bool(text) and text.upper() not in {"N/A", "UNKNOWN", "NONE"} and not mac_key(text) and not is_ip(text)
 
 
 def _date(epoch: int) -> str:
@@ -1176,10 +1200,57 @@ def _model_differs(declared: str, found: str) -> bool:
     return bool(a and b and a not in b and b not in a)
 
 
-def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckResult:
+def _days(epoch: int, now: float) -> int:
+    return max(0, int((now - epoch) // 86400)) if epoch else 0
+
+
+def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen], *,
+          replacements: Sequence[Mapping[str, Any]] = (), retire_after_days: int = RETIRE_AFTER_DAYS,
+          last_up: Optional[Mapping[str, int]] = None, now: Optional[float] = None) -> CheckResult:
+    """Correlate the declared map with discovery, item by item.
+
+    Each finding says what agrees or differs and, where the network has
+    settled the question, carries a `fix` that `plan_update` turns into an
+    edit, so the check and the update can never disagree. The lifecycle
+    rules are the ones the rest of Netrune applies:
+
+    - a device is OFFLINE (red, as everywhere else) until it has been gone,
+      counted from the last time it answered (`last_up`, the health state's
+      last ONLINE sighting, which a scan from off the site cannot move),
+      `retire_after_days` (30, the same limit after which the Excel sync
+      treats a device as stale and the attention queue drops an identity
+      question); then it is RETIRE, and the update takes it off the map;
+    - REPLACED/RENAMED come from the identity engine (ADR 0007/0008): a map
+      name that is now an alias of another record (a confirmed merge), a
+      serial that changed in place, or a pending continuity candidate at or
+      above its confidence floor (reported, not applied, until confirmed in
+      `health review`);
+    - MOVED means the network shows the same device somewhere else: a cable
+      on another port, a switch now hanging off another switch, an AP or a
+      phone seen on another port.
+    """
+    now = time.time() if now is None else now
     findings: List[Dict[str, Any]] = []
     matched: Dict[str, Dict[str, Any]] = {}
     ident_to_node: Dict[str, str] = {}
+    fate: Dict[str, str] = {}   # node key -> OFFLINE | RETIRE | REPLACED | RENAMED
+    successor: Dict[str, Mapping[str, Any]] = {}
+    for item in replacements:
+        old = str(item.get("old") or "")
+        if old and float(item.get("confidence") or 0) > float((successor.get(old) or {}).get("confidence") or -1):
+            successor[old] = item
+    line_items: Dict[int, int] = defaultdict(int)
+    for entry in [*netmap.links, *netmap.attachments]:
+        line_items[entry.line] += 1
+
+    last_up = last_up or {}
+
+    def up_at(row: Mapping[str, Any]) -> int:
+        return int(last_up.get(Inventory.ident(row)) or row.get("last_seen") or 0)
+
+    def offline_since(row: Mapping[str, Any]) -> Tuple[bool, int]:
+        down = str(row.get("status") or "").upper() == "OFFLINE"
+        return down, _days(up_at(row), now) if down else 0
 
     # Devices --------------------------------------------------------------
     for node in netmap.nodes.values():
@@ -1201,23 +1272,70 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
         matched[node.key] = row
         ident_to_node[Inventory.ident(row)] = node.key
         found_name = str(row.get("name") or "").strip()
-        network = f"{found_name} {row.get('ip') or ''}".strip()
-        if str(row.get("status") or "").upper() == "OFFLINE":
-            network += f" (offline, last seen {_date(int(row.get('last_seen') or 0))})"
+        down, days = offline_since(row)
+        last = _date(up_at(row))
+        network = f"{found_name} {row.get('ip') or ''}".strip() + (f" OFFLINE, last up {last} ({days} days)" if down else "")
+        serial = str(row.get("serial") or "").strip()
+        serial_changed = bool(node.fields.get("serial") and serial and node.fields["serial"].strip().upper() != serial.upper())
+        renamed = bool(found_name and name_key(found_name) != node.key and how == "name" and _real_name(found_name))
+        hardware = {key: value for key, value in {"serial": serial, "model": str(row.get("model") or "").strip(),
+                                                  "mac": _colon_mac(row.get("mac"))}.items()
+                    if value and value.upper() not in {"N/A", "UNKNOWN"}}
+        if node.kind in LEAF_KINDS:
+            hardware.pop("model", None)
         differences = []
+        if not _real_name(node.name) and not is_ip(node.name):
+            differences.append(f"'{node.name}' is not a name: name the device, or write its IP as its name")
         if conflict and "the map's IP" not in conflict:
             differences.append(conflict)
         if node.ip and is_ip(node.ip) and node.ip not in {row.get("ip"), *(row.get("addresses") or [])}:
             owner = inventory.by_ip.get(node.ip)
             owner_note = f" (that address is {str(owner.get('name') or '').strip()})" if owner is not None else ""
             differences.append(f"IP {node.ip} on the map{owner_note}, {row.get('ip')} found")
-        serial = str(row.get("serial") or "").strip()
-        if node.fields.get("serial") and serial and node.fields["serial"].strip().upper() != serial.upper():
-            differences.append(f"serial {node.fields['serial']} on the map, {serial} found (replaced?)")
-        if node.fields.get("model") and row.get("model") and _model_differs(node.fields["model"], str(row["model"])):
+        if node.fields.get("model") and row.get("model") and _model_differs(node.fields["model"], str(row["model"])) and not serial_changed:
             differences.append(f"model {node.fields['model']} on the map, {row['model']} found")
-        if how != "name" and name_key(node.name) != name_key(found_name) and found_name:
+        if how not in {"name"} and name_key(node.name) != name_key(found_name) and found_name:
             differences.append(f"named {found_name} on the network (matched by {how})")
+        if renamed:
+            # The map's name is now an alias of this record: the operator
+            # merged the two (health review / inventory merge), so the device
+            # was renamed, or replaced by this one.
+            status = "REPLACED" if serial_changed else "RENAMED"
+            why = (f"replaced by {found_name} (serial {node.fields['serial']} -> {serial}); the records were merged"
+                   if serial_changed else f"now named {found_name} (the records were merged)")
+            fate[node.key] = status
+            findings.append(_finding(status, "device", node.name, label, network, "; ".join([why, *differences]), node.line, node.name,
+                                     fix={"do": "rename", "node": node.key, "name": found_name,
+                                          "values": {**hardware, **({"ip": str(row["ip"])} if is_ip(row.get("ip")) else {})}}))
+            continue
+        if serial_changed and not down:
+            fate[node.key] = "REPLACED"
+            findings.append(_finding("REPLACED", "device", node.name, label, network,
+                                     "; ".join([f"hardware replaced in place: serial {node.fields['serial']} -> {serial}", *differences]),
+                                     node.line, node.name, fix={"do": "fields", "node": node.key, "values": hardware}))
+            continue
+        if down:
+            heir = successor.get(Inventory.ident(row))
+            heir_row = inventory.by_ident.get(str((heir or {}).get("new") or "")) if heir else None
+            if heir_row is not None and str(heir_row.get("status") or "").upper() != "OFFLINE":
+                fate[node.key] = "REPLACED"
+                findings.append(_finding("REPLACED", "device", node.name, label, network,
+                                         f"probably replaced by {str(heir_row.get('name') or heir_row.get('ip')).strip()} "
+                                         f"({int(float(heir.get('confidence') or 0))}% from the identity engine); confirm it in "
+                                         "netrune health review and the next update renames it on the map", node.line, node.name))
+                continue
+            if days > retire_after_days:
+                fate[node.key] = "RETIRE"
+                findings.append(_finding("RETIRE", "device", node.name, label, network,
+                                         f"offline {days} days, past the {retire_after_days}-day limit; the update takes it off the map",
+                                         node.line, node.name, fix={"do": "retire", "node": node.key,
+                                                                    "why": f"offline since {last} ({days} days)"}))
+                continue
+            fate[node.key] = "OFFLINE"
+            findings.append(_finding("OFFLINE", "device", node.name, label, network,
+                                     "; ".join([f"taken off the map after {retire_after_days} days offline", *differences]),
+                                     node.line, node.name))
+            continue
         if differences:
             findings.append(_finding("DIFFERENT", "device", node.name, label, network, "; ".join(differences), node.line, node.name))
         else:
@@ -1226,10 +1344,17 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
     current_from: Set[str] = {item.a for item in seen if item.current}
     by_pair: Dict[Tuple[str, str], List[Seen]] = defaultdict(list)
     by_port: Dict[Tuple[str, str], List[Seen]] = defaultdict(list)
+    lldp_from: Dict[str, List[Seen]] = defaultdict(list)
     for item in seen:
         if item.b:
             by_pair[(item.a, item.b)].append(item)
         by_port[(item.a, port_key(item.a_port))].append(item)
+        if item.current and item.b and item.source != "spanning-tree":
+            lldp_from[item.a].append(item)
+            lldp_from[item.b].append(Seen(item.b, item.b_name, item.b_port, item.a, item.a_name, item.a_port, item.source, True, item.last_seen))
+
+    def gone(key: str) -> str:
+        return fate.get(key, "") if fate.get(key) in {"OFFLINE", "RETIRE"} else ""
 
     # Links ----------------------------------------------------------------
     mapped_pairs: Set[Tuple[str, str]] = set()
@@ -1242,26 +1367,32 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
             continue
         a, b = Inventory.ident(a_row), Inventory.ident(b_row)
         mapped_pairs.add(tuple(sorted((a, b))))  # type: ignore[arg-type]
+        down = [(name, gone(name_key(name))) for name in (link.a, link.b) if gone(name_key(name))]
+        if down:
+            name, state = down[0]
+            row = a_row if name_key(name) == name_key(link.a) else b_row
+            findings.append(_finding(state, "link", subject, subject, f"{name} OFFLINE, last up {_date(up_at(row))}",
+                                     f"{name} is offline" + ("; the line goes with it when it is retired" if state == "RETIRE" else ""),
+                                     link.line, link.a))
+            continue
         evidence = [(item, False) for item in by_pair.get((a, b), [])] + [(item, True) for item in by_pair.get((b, a), [])]
 
-        def ports_agree(item: Seen, flipped: bool) -> bool:
-            near, far = (item.b_port, item.a_port) if flipped else (item.a_port, item.b_port)
-            return ((not link.a_port or not near or port_key(link.a_port) == port_key(near))
-                    and (not link.b_port or not far or port_key(link.b_port) == port_key(far)))
-
-        def shown(item: Seen, flipped: bool) -> str:
-            near, far = (item.b_port, item.a_port) if flipped else (item.a_port, item.b_port)
-            return f"{link.a} {near or '?'} -> {link.b} {far or '?'} ({item.source})"
+        def near_far(item: Seen, flipped: bool) -> Tuple[str, str]:
+            return (item.b_port, item.a_port) if flipped else (item.a_port, item.b_port)
 
         def contradicts(item: Seen, flipped: bool) -> bool:
-            near, far = (item.b_port, item.a_port) if flipped else (item.a_port, item.b_port)
+            near, far = near_far(item, flipped)
             return bool((link.a_port and near and port_key(link.a_port) != port_key(near))
                         or (link.b_port and far and port_key(link.b_port) != port_key(far)))
 
         def confirms(item: Seen, flipped: bool) -> bool:
-            near, far = (item.b_port, item.a_port) if flipped else (item.a_port, item.b_port)
+            near, far = near_far(item, flipped)
             return bool((not link.a_port or (near and port_key(link.a_port) == port_key(near)))
                         and (not link.b_port or (far and port_key(link.b_port) == port_key(far))))
+
+        def shown(item: Seen, flipped: bool) -> str:
+            near, far = near_far(item, flipped)
+            return f"{link.a} {near or '?'} -> {link.b} {far or '?'} ({item.source})"
 
         # LLDP/CDP names both ports; spanning tree knows only its own side,
         # so it speaks only when LLDP/CDP says nothing about these two.
@@ -1275,23 +1406,49 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
             continue
         if against:
             item, flipped = max(against, key=lambda pair: _port_quality(pair[0].a_port) + _port_quality(pair[0].b_port))
-            findings.append(_finding("DIFFERENT", "link", subject, subject, shown(item, flipped),
-                                     "same two devices, different port(s): moved cable or a map typo", link.line, link.a))
+            near, far = near_far(item, flipped)
+            single = line_items[link.line] == 1
+            findings.append(_finding("MOVED", "link", subject, subject, shown(item, flipped),
+                                     "the cable is on another port" + ("" if single else " (a port range: edit it by hand)"),
+                                     link.line, link.a,
+                                     fix={"do": "ports", "line": link.line, "a_port": near or link.a_port, "b_port": far or link.b_port}
+                                     if single and item.source != "spanning-tree" else None))
             continue
         if pool:
             item, flipped = pool[0]
             findings.append(_finding("OK", "link", subject, subject, shown(item, flipped),
                                      "the two are linked; the network does not name the port(s) to confirm them", link.line, link.a))
             continue
+        # Not joined any more. Where is the far device now?
+        elsewhere = [item for item in lldp_from.get(b, []) if item.b and item.b != a
+                     and (inventory.by_ident.get(item.b) or {}).get("kind") == "device"]
+        # Only a switch with one other switch neighbour can be said to have
+        # moved to it; a distribution switch also sees its own downstream.
+        others = {item.b for item in elsewhere}
+        upstream = elsewhere if len(others) == 1 else []
         on_port = [item for item in by_port.get((a, port_key(link.a_port)), []) if item.current and item.b != b] if link.a_port else []
         past = sorted((item for item, _ in evidence if not item.current), key=lambda item: -item.last_seen)
-        if on_port:
+        if upstream:
+            now_at = upstream[0]
+            owner = ident_to_node.get(now_at.b)
+            findings.append(_finding("MOVED", "link", subject, subject,
+                                     f"{link.b} {now_at.a_port or '?'} -> {now_at.b_name} {now_at.b_port or '?'} ({now_at.source})",
+                                     f"{link.b} now hangs off {now_at.b_name}" + ("" if owner else " (not on the map)"),
+                                     link.line, link.a,
+                                     fix={"do": "relink", "line": link.line, "owner": netmap.nodes[owner].name if owner else link.b,
+                                          "text": (render_port_line(Link(netmap.nodes[owner].name, now_at.b_port, link.b, now_at.a_port))
+                                                   if owner else render_port_line(Link(link.b, now_at.a_port, now_at.b_name, now_at.b_port))),
+                                          "why": f"moved to {now_at.b_name} {now_at.b_port}".rstrip()}
+                                     if line_items[link.line] == 1 else None))
+        elif on_port:
             other = on_port[0]
             findings.append(_finding("DIFFERENT", "link", subject, subject,
                                      f"{link.a} {link.a_port} -> {other.b_name or '?'} {other.b_port}".rstrip() + f" ({other.source})",
                                      "that port leads somewhere else now", link.line, link.a))
         elif a in current_from or b in current_from:
             hint = f"last seen {_date(past[0].last_seen)}" if past else "neither switch reports it over LLDP/CDP"
+            if len(others) > 1:
+                hint += "; " + link.b + " is linked to " + ", ".join(sorted({item.b_name for item in elsewhere})[:4]) + " now"
             findings.append(_finding("NOT SEEN", "link", subject, subject, "", hint, link.line, link.a))
         elif past:
             findings.append(_finding("STALE", "link", subject, subject, shown(past[0], False),
@@ -1301,21 +1458,64 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
 
     # Attachments ----------------------------------------------------------
     declared_ports: Dict[str, Set[str]] = defaultdict(set)
+    phones_now: Dict[str, Seen] = {}
+    phones_last: Dict[str, int] = {}
+    for item in seen:
+        if _looks_phone(item.b_name):
+            if item.current:
+                phones_now.setdefault(name_key(item.b_name), item)
+            else:
+                phones_last[name_key(item.b_name)] = max(phones_last.get(name_key(item.b_name), 0), item.last_seen)
     for item in netmap.attachments:
         switch_row = matched.get(name_key(item.switch))
         subject = f"{item.switch} {item.port or '(port?)'} {item.kind}" + (f" {item.label}" if item.label else "")
+        single = line_items[item.line] == 1
         if switch_row is None:
             findings.append(_finding("UNKNOWN", "attachment", subject, subject, "", f"{item.switch} is not matched to a discovered device", item.line, item.switch))
             continue
         switch = Inventory.ident(switch_row)
         if item.port:
             declared_ports[switch].add(port_key(item.port))
+        state = gone(name_key(item.switch))
+        if state:
+            findings.append(_finding(state, "attachment", subject, subject, f"{item.switch} OFFLINE", f"{item.switch} is offline", item.line, item.switch))
+            continue
         here = [s for s in (by_port.get((switch, port_key(item.port)), []) if item.port else [s for s in seen if s.a == switch]) if s.current]
         candidates = {id(row): row for key in (str(switch_row.get("ip") or ""), name_key(switch_row.get("name")))
                       for row in inventory.aps_on.get(key, [])}.values()
         aps_here = [row for row in candidates if not item.port or port_key(row.get("switch_port")) == port_key(item.port)]
         label_key = name_key(item.label)
         if item.kind == "ap":
+            named = inventory.by_name_one(item.label, "ap") if item.label else None
+            if named is not None and named.get("kind") != "ap":
+                named = None
+            if named is not None:
+                ap_down, ap_days = offline_since(named)
+                at_switch = name_key(named.get("switch_name")) == name_key(switch_row.get("name")) or named.get("switch_ip") == switch_row.get("ip")
+                at_port = at_switch and (not item.port or port_key(named.get("switch_port")) == port_key(item.port))
+                where = f"{str(named.get('switch_name') or named.get('switch_ip') or '?').strip()} {short_port(named.get('switch_port'))}".strip()
+                if ap_down and ap_days > retire_after_days:
+                    findings.append(_finding("RETIRE", "attachment", subject, subject, f"AP {named.get('name')} OFFLINE, last up {_date(up_at(named))}",
+                                             f"offline {ap_days} days, past the {retire_after_days}-day limit; the update takes it off the map",
+                                             item.line, item.switch, fix={"do": "comment", "line": item.line,
+                                                                         "why": f"retired: offline {ap_days} days"} if single else None))
+                elif ap_down:
+                    findings.append(_finding("OFFLINE", "attachment", subject, subject, f"AP {named.get('name')} OFFLINE, last up {_date(up_at(named))}",
+                                             f"taken off the map after {retire_after_days} days offline", item.line, item.switch))
+                elif at_port or (at_switch and not named.get("switch_port")):
+                    findings.append(_finding("OK", "attachment", subject, subject, f"AP {named.get('name')} at {where}", "", item.line, item.switch))
+                elif named.get("switch_name") or named.get("switch_ip"):
+                    target = inventory.by_ip.get(str(named.get("switch_ip") or "")) or inventory.by_name_one(named.get("switch_name") or "", "device")
+                    owner = ident_to_node.get(Inventory.ident(target)) if target else None
+                    findings.append(_finding("MOVED", "attachment", subject, subject, f"AP {named.get('name')} at {where}",
+                                             f"the AP is on {where} now" + ("" if owner else " (that switch is not on the map)"),
+                                             item.line, item.switch,
+                                             fix={"do": "move", "line": item.line, "owner": netmap.nodes[owner].name,
+                                                  "text": render_port_line(Attachment(netmap.nodes[owner].name, short_port(named.get("switch_port")), "ap", item.label)),
+                                                  "why": f"moved to {where}"} if owner and single else None))
+                else:
+                    findings.append(_finding("OK", "attachment", subject, subject, f"AP {named.get('name')} (port not known)", "", item.line, item.switch))
+                continue
             names = [str(row.get("name") or "").strip() for row in aps_here] + [s.b_name for s in here if _looks_ap(s, inventory)]
             names = [name for name in names if name]
             if not names:
@@ -1330,12 +1530,31 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
             continue
         if item.kind == "phone":
             phones = [s for s in here if _looks_phone(s.b_name)]
-            if phones:
-                wanted = mac_key(item.label) or mac_key(item.fields.get("mac", ""))
-                if wanted and not any(mac_key(s.b_name) == wanted for s in phones):
+            wanted = mac_key(item.label) or mac_key(item.fields.get("mac", ""))
+            wanted_name = f"sep{wanted}" if wanted else ""
+            if wanted and not any(mac_key(s.b_name) == wanted for s in phones):
+                now_at = phones_now.get(wanted_name)
+                last_seen = phones_last.get(wanted_name, 0)
+                if now_at is not None:
+                    owner = ident_to_node.get(now_at.a)
+                    findings.append(_finding("MOVED", "attachment", subject, subject, f"phone {now_at.b_name} at {now_at.a_name} {now_at.a_port}",
+                                             f"the phone is on {now_at.a_name} {now_at.a_port} now", item.line, item.switch,
+                                             fix={"do": "move", "line": item.line, "owner": netmap.nodes[owner].name,
+                                                  "text": render_port_line(Attachment(netmap.nodes[owner].name, now_at.a_port, "phone", item.label)),
+                                                  "why": f"moved to {now_at.a_name} {now_at.a_port}"} if owner and single else None))
+                elif phones:
                     findings.append(_finding("DIFFERENT", "attachment", subject, subject, f"phone {phones[0].b_name}", "a different phone is there", item.line, item.switch))
+                elif last_seen and _days(last_seen, now) > retire_after_days:
+                    findings.append(_finding("RETIRE", "attachment", subject, subject, f"last seen {_date(last_seen)}",
+                                             f"not seen for {_days(last_seen, now)} days; the update takes it off the map", item.line, item.switch,
+                                             fix={"do": "comment", "line": item.line, "why": f"retired: not seen since {_date(last_seen)}"} if single else None))
+                elif switch in current_from:
+                    findings.append(_finding("NOT SEEN", "attachment", subject, subject, "",
+                                             f"last seen {_date(last_seen)}" if last_seen else "not seen on any port", item.line, item.switch))
                 else:
-                    findings.append(_finding("OK", "attachment", subject, subject, f"phone {phones[0].b_name}", "", item.line, item.switch))
+                    findings.append(_finding("UNKNOWN", "attachment", subject, subject, "", "no LLDP/CDP data from this switch yet", item.line, item.switch))
+            elif phones:
+                findings.append(_finding("OK", "attachment", subject, subject, f"phone {phones[0].b_name}", "", item.line, item.switch))
             elif switch in current_from:
                 findings.append(_finding("NOT SEEN", "attachment", subject, subject, "", "no phone announced itself there over CDP/LLDP (a phone without CDP/LLDP stays invisible here)", item.line, item.switch))
             else:
@@ -1351,6 +1570,7 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
     discovered: Dict[Tuple[str, ...], Dict[str, Any]] = {}
     unmapped: Dict[str, Dict[str, Any]] = {}
     endpoints: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    moved_to = {(f["fix"]["owner"], f["fix"].get("text", "")) for f in findings if f.get("fix") and f["fix"]["do"] in {"relink", "move"}}
     # A port that leads to another switch is an uplink: an AP the AP scan
     # placed there was seen through the trunk, not plugged in.
     uplinks = {(item.a, port_key(item.a_port)) for item in seen
@@ -1383,7 +1603,7 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
         if kind:
             endpoints.setdefault((item.a, port_key(item.a_port)), {"switch": a_node.name, "port": item.a_port, "kind": kind, "label": item.b_name})
     for row in inventory.rows:
-        if row.get("kind") != "ap":
+        if row.get("kind") != "ap" or str(row.get("status") or "").upper() == "OFFLINE":
             continue
         switch_row = inventory.by_ip.get(str(row.get("switch_ip") or "")) or inventory.by_name_one(row.get("switch_name") or "", "device")
         switch = Inventory.ident(switch_row)
@@ -1392,10 +1612,13 @@ def check(netmap: NetMap, inventory: Inventory, seen: Sequence[Seen]) -> CheckRe
             endpoints.setdefault((switch, port_key(row.get("switch_port"))), {
                 "switch": netmap.nodes[ident_to_node[switch]].name, "port": short_port(row.get("switch_port")), "kind": "ap",
                 "label": str(row.get("name") or "").strip()})
+    # What a MOVED fix will write is not also offered as new.
+    endpoints = {key: entry for key, entry in endpoints.items()
+                 if (entry["switch"], render_port_line(Attachment(entry["switch"], entry["port"], entry["kind"], entry["label"]))) not in moved_to}
     for entry in discovered.values():
         subject = f"{entry['a']} {entry['a_port']} -> {entry['b']} {entry['b_port']}".strip()
         findings.append(_finding("NOT ON MAP", "link", subject, "", f"{subject} ({entry['source']})",
-                                 "both devices are on the map; 'map update' adds the link", -1, entry["a"]))
+                                 "both devices are on the map; the update adds the link", -1, entry["a"]))
     for entry in unmapped.values():
         where = ", ".join(dict.fromkeys(f"{link['a']} {link['a_port']}".strip() for link in entry["links"]))
         findings.append(_finding("INFO", "device", entry["name"], "", f"{entry['name']} {entry['ip'] or ''}".strip(),
@@ -1467,11 +1690,68 @@ def _node_fills(node: Node, row: Mapping[str, Any], overwrite: bool) -> Dict[str
 
 
 def plan_update(netmap: NetMap, result: CheckResult, *, add_new: bool = False, attachments: bool = False,
-                overwrite: bool = False, stamp: str = "") -> List[Edit]:
+                overwrite: bool = False, retire: bool = True, stamp: str = "") -> List[Edit]:
+    """Edits that bring the map in line with the network: what the check
+    settled (moves, confirmed replacements and renames, devices offline past
+    the limit), then blanks filled, then what the network adds."""
     stamp = stamp or f"netrune {today()}"
     edits: List[Edit] = []
+    settled: Set[str] = set()       # nodes whose line a lifecycle edit already rewrites
+    touched_lines: Set[int] = set()
+    for finding in result.findings:
+        fix = finding.get("fix")
+        if not fix:
+            continue
+        do = fix["do"]
+        if do == "retire":
+            if not retire:
+                continue
+            node = netmap.nodes.get(fix["node"])
+            if node is None:
+                continue
+            settled.add(node.key)
+            edits.append(Edit("retire", node=node.key, text=fix["why"], why=f"offline past the limit: {fix['why']}"))
+            for link in netmap.links:
+                if link.line >= 0 and name_key(link.b if name_key(link.a) != node.key else link.a) == node.key \
+                        and not (node.line <= link.line <= node.end) and link.line not in touched_lines:
+                    touched_lines.add(link.line)
+                    edits.append(Edit("comment", line=link.line, text=f"{node.name} retired: {fix['why']}", why="link to a retired device"))
+        elif do == "comment" and retire and fix["line"] not in touched_lines:
+            touched_lines.add(fix["line"])
+            edits.append(Edit("comment", line=fix["line"], text=fix["why"], why=finding["status"].lower()))
+        elif do == "rename":
+            node = netmap.nodes.get(fix["node"])
+            if node is None:
+                continue
+            settled.add(node.key)
+            edits.append(Edit("rename", node=node.key, text=fix["name"], values=dict(fix.get("values") or {}),
+                              why=finding["hint"].split(";")[0]))
+            for link in netmap.links:
+                for written in (link.a, link.b):
+                    if name_key(written) == node.key and link.line >= 0 and not (node.line <= link.line <= node.end and written == link.a and not link.top_level):
+                        edits.append(Edit("rename_ref", line=link.line, text=fix["name"], values={"old": written}, why="renamed device"))
+            for item in netmap.attachments:
+                if name_key(item.label) == node.key and item.line >= 0:
+                    edits.append(Edit("rename_ref", line=item.line, text=fix["name"], values={"old": item.label}, why="renamed device"))
+        elif do == "fields":
+            settled.add(fix["node"])
+            edits.append(Edit("fields", node=fix["node"], values=dict(fix["values"]), why=finding["hint"].split(";")[0]))
+        elif do == "ports" and fix["line"] not in touched_lines:
+            link = next((link for link in netmap.links if link.line == fix["line"]), None)
+            if link is None:
+                continue
+            touched_lines.add(fix["line"])
+            moved = Link(link.a, fix["a_port"], link.b, fix["b_port"], link.note, link.line, link.top_level)
+            edits.append(Edit("replace", line=link.line, text=_rewrite_link_ports(netmap.lines[link.line], link, moved),
+                              why="cable moved to another port"))
+        elif do in {"relink", "move"} and fix["line"] not in touched_lines:
+            touched_lines.add(fix["line"])
+            edits.append(Edit("comment", line=fix["line"], text=fix["why"], why="moved"))
+            edits.append(Edit("add", node=name_key(fix["owner"]), lines=[f"{fix['text']}  # {stamp}: {fix['why']}"], why="moved here"))
     for key, row in result.matched.items():
         node = netmap.nodes[key]
+        if key in settled:
+            continue
         values = _node_fills(node, row, overwrite)
         if node.kind in LEAF_KINDS:
             values.pop("model", None)
@@ -1479,19 +1759,20 @@ def plan_update(netmap: NetMap, result: CheckResult, *, add_new: bool = False, a
             edits.append(Edit("fields", node=key, values=values, why="filled from the inventory"))
     # Ports the map left blank on a link, where the network shows exactly one cable.
     for link in netmap.links:
-        if link.line < 0 or (link.a_port and link.b_port):
+        if link.line < 0 or (link.a_port and link.b_port) or link.line in touched_lines:
             continue
         a_row, b_row = result.matched.get(name_key(link.a)), result.matched.get(name_key(link.b))
         if a_row is None or b_row is None:
             continue
         a, b = Inventory.ident(a_row), Inventory.ident(b_row)
         options = {(item.a_port if item.a == a else item.b_port, item.b_port if item.a == a else item.a_port)
-                   for item in result.seen if item.current and {item.a, item.b} == {a, b}}
+                   for item in result.seen if item.current and {item.a, item.b} == {a, b} and item.source != "spanning-tree"}
         options = {pair for pair in options if (not link.a_port or port_key(pair[0]) == port_key(link.a_port))
                    and (not link.b_port or port_key(pair[1]) == port_key(link.b_port))}
         if len(options) == 1:
             a_port, b_port = next(iter(options))
             filled = Link(link.a, link.a_port or a_port, link.b, link.b_port or b_port, link.note, link.line, link.top_level)
+            touched_lines.add(link.line)
             edits.append(Edit("replace", line=link.line, text=_rewrite_link_line(netmap.lines[link.line], filled, link), why="ports filled from LLDP/CDP"))
     for entry in result.discovered_links:
         edits.append(Edit("add", node=name_key(entry["a"]), lines=[render_port_line(Link(entry["a"], entry["a_port"], entry["b"], entry["b_port"]), stamp=stamp)],
@@ -1511,6 +1792,44 @@ def plan_update(netmap: NetMap, result: CheckResult, *, add_new: bool = False, a
                               lines=[render_port_line(Attachment(entry["switch"], entry["port"], entry["kind"], entry["label"]), stamp=stamp)],
                               why=f"{entry['kind']} seen on the port"))
     return edits
+
+
+def _rewrite_link_ports(original: str, before: Link, after: Link) -> str:
+    """Put a moved cable's ports into its line, keeping names and comment."""
+    body, comment = original, ""
+    match = re.search(r"(^|\s)#", original)
+    if match:
+        body, comment = original[:match.start()], original[match.start():]
+    if after.b_port and after.b_port != before.b_port:
+        if before.b_port:
+            body = re.sub(rf"(\s{_ARROW_RE}\s+{_NAME_RE}\s+){re.escape(before.b_port)}(?!\S)", lambda m: m.group(1) + after.b_port, body, count=1)
+        else:
+            body = re.sub(rf"(\s{_ARROW_RE}\s+{_NAME_RE})", lambda m: f"{m.group(1)} {after.b_port}", body, count=1)
+    if after.a_port and after.a_port != before.a_port:
+        if before.top_level:
+            if before.a_port:
+                body = re.sub(rf"^(\s*{_NAME_RE}\s+){re.escape(before.a_port)}(?!\S)", lambda m: m.group(1) + after.a_port, body, count=1)
+            else:
+                body = re.sub(rf"^(\s*{_NAME_RE})", lambda m: f"{m.group(1)} {after.a_port}", body, count=1)
+        elif before.a_port:
+            body = re.sub(rf"^(\s*){re.escape(before.a_port)}(?!\S)", lambda m: m.group(1) + after.a_port, body, count=1)
+        else:
+            body = re.sub(rf"^(\s*)({_ARROW_RE})", lambda m: f"{m.group(1)}{after.a_port} {m.group(2)}", body, count=1)
+    return body + comment
+
+
+def _comment_line(line: str, note: str) -> str:
+    indent = re.match(r"\s*", line).group(0)
+    return f"{indent}# {line.strip()}  # {note}"
+
+
+def _rename_in_line(line: str, old: str, new: str) -> str:
+    body, comment = line, ""
+    match = re.search(r"(^|\s)#", line)
+    if match:
+        body, comment = line[:match.start()], line[match.start():]
+    pattern = re.compile(rf"(?<![\w.\-]){re.escape(old)}(?![\w\-])", re.IGNORECASE)
+    return pattern.sub(lambda m: _quote(new), body, count=1) + comment
 
 
 _ARROW_RE = r"(?:<-->|<->|-->|->|=>|--|\u2192|\u2194)"
@@ -1634,16 +1953,53 @@ def _set_header_values(line: str, node: Node, values: Mapping[str, str]) -> str:
 def apply_edits(netmap: NetMap, edits: Sequence[Edit], *, section: str = "") -> str:
     """The operator's file with `edits` applied: lines rewritten in place,
     port lines added at the end of their device's block, new devices
-    appended in one marked section. Nothing is removed."""
+    appended in one marked section, retired devices' blocks moved, commented
+    out, to a section of their own. Nothing is deleted."""
     lines = list(netmap.lines)
     inserts: Dict[int, List[str]] = defaultdict(list)
     appended: List[str] = []
     new_nodes: Dict[str, List[str]] = {}
+    removed: Set[int] = set()
+    commented: Set[int] = set()
+    retired: List[str] = []
+    # Retirements first: a retired device's block leaves the map whole, and
+    # nothing else may edit a line inside it.
     for edit in edits:
+        node = netmap.nodes.get(edit.node) if edit.action == "retire" else None
+        if node is None or node.line < 0:
+            continue
+        block = list(range(node.line, node.end + 1))
+        retired.append(_comment_line(lines[node.line], f"retired {today()}: {edit.text}"))
+        retired += [("#" + lines[index]) if lines[index].strip() and not lines[index].lstrip().startswith("#") else lines[index]
+                    for index in block[1:]]
+        retired.append("")
+        removed.update(block)
+    for edit in edits:
+        if edit.action == "comment" and 0 <= edit.line < len(lines) and edit.line not in removed | commented:
+            lines[edit.line] = _comment_line(lines[edit.line], f"netrune {today()}: {edit.text}")
+            commented.add(edit.line)
+    for edit in edits:
+        if edit.action in {"replace", "rename_ref"} and (edit.line in removed or edit.line in commented):
+            continue
+        node = netmap.nodes.get(edit.node) if edit.node else None
+        if node is not None and node.line in removed:
+            continue
         if edit.action == "replace" and 0 <= edit.line < len(lines):
             lines[edit.line] = edit.text
+        elif edit.action == "rename_ref" and 0 <= edit.line < len(lines):
+            lines[edit.line] = _rename_in_line(lines[edit.line], edit.values["old"], edit.text)
+        elif edit.action == "rename" and node is not None:
+            if node.line >= 0:
+                header = re.sub(r"^(\s*)(\"[^\"]+\"|'[^']+'|\S+)", lambda m: m.group(1) + _quote(edit.text), lines[node.line], count=1)
+                body, comment = _strip_comment(header)
+                note = f"was {node.name} until {today()}"
+                header = body + (f"  {comment}" if comment else "") + f"  # {note}"
+                lines[node.line] = _set_header_values(header, node, edit.values)
+            else:
+                fresh = Node(edit.text, node.kind, edit.values.get("ip", node.ip), node.location,
+                             {**node.fields, **{k: v for k, v in edit.values.items() if k != "ip"}})
+                new_nodes.setdefault(edit.node, [render_header(fresh) + f"  # was {node.name} until {today()}"])
         elif edit.action == "fields":
-            node = netmap.nodes.get(edit.node)
             if node is None:
                 continue
             if node.line >= 0:
@@ -1669,14 +2025,19 @@ def apply_edits(netmap: NetMap, edits: Sequence[Edit], *, section: str = "") -> 
         appended += block + [""]
     out: List[str] = []
     for index, line in enumerate(lines):
-        out.append(line)
-        if index in inserts:
+        if index not in removed:
+            out.append(line)
+        if index in inserts and index not in removed:
             indent = _block_indent(lines, netmap, index)
             out.extend(indent + item.lstrip() for item in inserts[index])
     while out and not out[-1].strip():
         out.pop()
     if appended:
         out += ["", section or f"# --- Added by netrune, {today()} ---"] + appended
+    if retired:
+        while out and not out[-1].strip():
+            out.pop()
+        out += ["", f"# --- Retired by netrune, {today()}: offline past the limit (delete the leading '# ' to put one back) ---"] + retired
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -1701,7 +2062,11 @@ def describe_edits(edits: Sequence[Edit], netmap: NetMap) -> List[Dict[str, str]
             change = edit.text.strip()
         else:
             change = " | ".join(line.strip() for line in edit.lines)
-        rows.append({"device": name, "change": {"fields": "set", "add": "add", "node": "new device", "replace": "fill ports"}[edit.action],
+        if edit.action in {"retire", "comment", "rename", "rename_ref"}:
+            change = edit.text if edit.action != "rename_ref" else f"{edit.values.get('old')} -> {edit.text}"
+        rows.append({"device": name, "change": {"fields": "set", "add": "add", "node": "new device", "replace": "rewrite line",
+                                                 "retire": "retire", "comment": "comment out", "rename": "rename",
+                                                 "rename_ref": "rename reference"}[edit.action],
                      "detail": change, "why": edit.why})
     return rows
 
@@ -1733,9 +2098,10 @@ def to_csv(netmap: NetMap) -> str:
     return buffer.getvalue()
 
 
-_STATUS_COLOURS = {"OK": ("#d5e8d4", "#82b366"), "DIFFERENT": ("#ffe6cc", "#d79b00"), "NOT SEEN": ("#f8cecc", "#b85450"),
-                   "NO MATCH": ("#f8cecc", "#b85450"), "STALE": ("#fff2cc", "#d6b656"), "UNKNOWN": ("#f5f5f5", "#999999"),
-                   "NOT ON MAP": ("#dae8fc", "#6c8ebf")}
+_STATUS_COLOURS = {"OK": ("#d5e8d4", "#82b366"), "DIFFERENT": ("#ffe6cc", "#d79b00"), "MOVED": ("#ffe6cc", "#d79b00"),
+                   "NOT SEEN": ("#f8cecc", "#b85450"), "NO MATCH": ("#f8cecc", "#b85450"), "OFFLINE": ("#f8cecc", "#b85450"),
+                   "RETIRE": ("#e6e6e6", "#b85450"), "REPLACED": ("#e1d5e7", "#9673a6"), "RENAMED": ("#e1d5e7", "#9673a6"),
+                   "STALE": ("#fff2cc", "#d6b656"), "UNKNOWN": ("#f5f5f5", "#999999"), "NOT ON MAP": ("#dae8fc", "#6c8ebf")}
 
 
 def to_drawio(netmap: NetMap, result: Optional[CheckResult] = None) -> str:
@@ -1806,7 +2172,7 @@ def to_drawio(netmap: NetMap, result: Optional[CheckResult] = None) -> str:
             continue
         status = link_status.get((name_key(link.a), port_key(link.a_port), name_key(link.b)), "NOT ON MAP" if link in extra_links else "")
         _, stroke = _STATUS_COLOURS.get(status, ("", "#000000"))
-        dashed = "dashed=1;" if status in {"NOT ON MAP", "UNKNOWN", "STALE"} else ""
+        dashed = "dashed=1;" if status in {"NOT ON MAP", "UNKNOWN", "STALE", "OFFLINE", "RETIRE"} else ""
         cells.append(f'<mxCell id="e{index}" value="" style="endArrow=none;html=1;strokeColor={stroke};{dashed}" edge="1" '
                      f'parent="1" source="{source}" target="{target}"><mxGeometry relative="1" as="geometry"/></mxCell>')
         for end, port in (("-0.7", link.a_port), ("0.7", link.b_port)):

@@ -6,18 +6,18 @@ _netrune_complete() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     domain="${COMP_WORDS[1]}"
     if (( COMP_CWORD == 1 )); then
-        COMPREPLY=( $(compgen -W 'inventory ap topology memory health backup device vault vlan lookup diagnose workflow commands db ask check init profile config secrets ingest plugin setup traffic path map excel support' -- "$cur") )
+        COMPREPLY=( $(compgen -W 'inventory ap topology memory health backup device vault vlan lookup diagnose workflow commands db ask check init profile config secrets ingest plugin setup traffic path excel support' -- "$cur") )
         return
     fi
     if (( COMP_CWORD == 2 )); then
         case "$domain" in
             inventory) COMPREPLY=( $(compgen -W 'scan list details activity forget merge merges unmerge import-flat export-flat' -- "$cur") ) ;;
             ap) COMPREPLY=( $(compgen -W 'scan controller neighbors list unjoined show on-switch moves timeline merge merges unmerge' -- "$cur") ) ;;
-            topology) COMPREPLY=( $(compgen -W 'scan stp links show changes timeline' -- "$cur") ) ;;
+            topology) COMPREPLY=( $(compgen -W 'scan stp links show check update import init edit export file tree changes timeline' -- "$cur") ) ;;
             memory) COMPREPLY=( $(compgen -W 'refresh switch device ip mac port timeline explain export prune' -- "$cur") ) ;;
             health) COMPREPLY=( $(compgen -W 'check status offline review attention timeline' -- "$cur") ) ;;
             backup) COMPREPLY=( $(compgen -W 'run history diff verify' -- "$cur") ) ;;
-            device) COMPREPLY=( $(compgen -W 'ssh show config inventory support identity trust-status trust-scan trust-enroll trust-forget' -- "$cur") ) ;;
+            device) COMPREPLY=( $(compgen -W 'ssh show config inventory support identity trust-status trust-scan trust-legacy trust-enroll trust-forget' -- "$cur") ) ;;
             vault) COMPREPLY=( $(compgen -W 'status set migrate unlock lock' -- "$cur") ) ;;
             vlan) COMPREPLY=( $(compgen -W 'locate propagation set' -- "$cur") ) ;;
             lookup) COMPREPLY=( $(compgen -W 'core mac mac-online mac-registry mac-all mac-inspect mac-locate mac-profile mac-history mac-vendor' -- "$cur") ) ;;
@@ -36,7 +36,6 @@ _netrune_complete() {
             setup) COMPREPLY=( $(compgen -W 'poller local' -- "$cur") ) ;;
             traffic) COMPREPLY=( $(compgen -W 'list watch ping subscribe name push dashboard health unwatch pause resume interval status interfaces poll daemon exporter backfill stack export pull remote verify report show' -- "$cur") ) ;;
             path) COMPREPLY=( $(compgen -W 'inspect findings history show' -- "$cur") ) ;;
-            map) COMPREPLY=( $(compgen -W 'show check update import init edit export path' -- "$cur") ) ;;
             excel) COMPREPLY=( $(compgen -W 'inspect sync export report' -- "$cur") ) ;;
             support) COMPREPLY=( $(compgen -W 'bundle' -- "$cur") ) ;;
         esac

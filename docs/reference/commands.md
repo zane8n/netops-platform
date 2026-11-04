@@ -77,7 +77,7 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | `check-mac-history` | `netrune check mac-history '<mac>'` | `read-only` | `text` | Every port and identity a MAC has had, newest first. |
 | `check-merges` | `netrune check merges` | `read-only` | `text` | Manual device merges in force. |
 | `check-morning` | `netrune check morning` | `network-read/local-write` | `text` | The daily routine: reachability, topology, realign memory, database health, filtering, the attention queue. |
-| `check-neighbours` | `netrune check neighbours` | `read-only` | `text` | What one switch sees on each port (LLDP/CDP). |
+| `check-neighbours` | `netrune check neighbours` | `read-only` | `text` | One switch port by port: what your map says, what LLDP/CDP shows. |
 | `check-path` | `netrune check path '<endpoint>' '<vlan>'` | `read-only` | `text` | The L2/L3 path to an endpoint on a VLAN, hop by hop, with findings. |
 | `check-port-health` | `netrune check port-health '<switch>' '<port>'` | `read-only` | `text` | Live: speed/duplex negotiation and error-counter growth on one port. |
 | `check-port-history` | `netrune check port-history '<switch>' '<port>'` | `read-only` | `text` | What has been plugged into one switch port over time. |
@@ -140,6 +140,7 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | `device-support` | `netrune device support '<target>'` | `read-only` | `table` | Classify a device and show driver capability maturity for Cisco, Aruba, or Ruckus. |
 | `device-trust-enroll` | `netrune device trust enroll '<target>' --fingerprint '<fingerprint>' --confirm` | `local-write` | `table` | Enroll only an out-of-band verified SSH host-key fingerprint. |
 | `device-trust-forget` | `netrune device trust forget '<target>' --confirm` | `local-write` | `table` | Remove a target from the managed SSH trust store. |
+| `device-trust-legacy` | `netrune device trust legacy scan` | `network-read` | `table` | Find the switches that only negotiate SHA-1-era SSH (no credentials sent) and, with --confirm, offer legacy algorithms to those hosts only. |
 | `device-trust-scan` | `netrune device trust scan '<target>'` | `network-read` | `table` | Retrieve SSH host keys and SHA-256 fingerprints without enrolling them. |
 | `device-trust-status` | `netrune device trust status '<target>'` | `read-only` | `table` | Inspect managed SSH host-key fingerprints without network access. |
 
@@ -226,19 +227,6 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | `lookup-mac-registry-refresh` | `netrune lookup mac registry refresh` | `network-read` | `table` | Refresh all IEEE public MAC assignment CSV registries into the private local cache. |
 | `lookup-mac-vendor` | `netrune lookup mac vendor '<mac>'` | `read-only` | `text` | Resolve a MAC prefix from the locally installed OUI database. |
 
-## map
-
-| Command ID | Invocation | Safety | Output | Purpose |
-|---|---|---|---|---|
-| `map-check` | `netrune map check` | `read-only` | `text` | Compare the network map with discovered inventory and LLDP/CDP/spanning-tree links: what agrees, differs, is not seen, or is not on the map. |
-| `map-edit` | `netrune map edit` | `local-write` | `terminal` | Open the network map in your editor, then validate it. |
-| `map-export` | `netrune map export '<file>'` | `local-write` | `text` | Write the map as CSV, text, or a draw.io diagram coloured by a fresh check. |
-| `map-import` | `netrune map import '<file>' --dry-run` | `local-write` | `text` | Merge a text, CSV, Excel, draw.io, or Visio map into the network map. Apply explicitly in the CLI with --confirm. |
-| `map-init` | `netrune map init` | `local-write` | `text` | Write an empty map template, or with --from-network a draft from discovered switches and links. |
-| `map-path` | `netrune map path` | `read-only` | `text` | Print where the active profile keeps its network map. |
-| `map-show` | `netrune map show` | `read-only` | `text` | Summarise the operator's network map: devices per location and the last check. |
-| `map-update` | `netrune map update --dry-run` | `local-write` | `text` | Fill blanks and add discovered links (and with flags, neighbouring switches, APs, and phones) into the map file. Apply explicitly in the CLI with --confirm. |
-
 ## memory
 
 | Command ID | Invocation | Safety | Output | Purpose |
@@ -315,11 +303,19 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | Command ID | Invocation | Safety | Output | Purpose |
 |---|---|---|---|---|
 | `topology-changes` | `netrune topology changes` | `read-only` | `table` | Show recorded topology changes newest first. |
+| `topology-check` | `netrune topology check` | `read-only` | `text` | Compare your network map with discovery: offline, retire, moved, replaced, renamed, different, not seen, not on the map. |
+| `topology-edit` | `netrune topology edit` | `local-write` | `terminal` | Open the network map in your editor, then validate it. |
+| `topology-export` | `netrune topology export '<file>'` | `local-write` | `text` | Write the map as CSV, text, or a draw.io diagram coloured by a fresh check. |
+| `topology-file` | `netrune topology file` | `read-only` | `text` | Print where the active profile keeps its network map. |
+| `topology-import` | `netrune topology import '<file>' --dry-run` | `local-write` | `text` | Merge a text, CSV, Excel, draw.io, or Visio map into your network map. Apply explicitly in the CLI with --confirm. |
+| `topology-init` | `netrune topology init` | `local-write` | `text` | Write an empty map template, or with --from-network a draft from discovered switches and links. |
 | `topology-links` | `netrune topology links` | `read-only` | `table` | Show spanning-tree derived switch links with source confidence. |
 | `topology-scan` | `netrune topology scan` | `network-read/local-write` | `log` | Refresh LLDP/CDP topology. |
-| `topology-show` | `netrune topology show '<target>'` | `network-read` | `table` | Show topology, optionally querying one target. |
+| `topology-show` | `netrune topology show '<target>'` | `read-only` | `table` | One picture of the topology: discovery and your network map merged, overall or port by port for one device. |
 | `topology-stp` | `netrune topology stp '<target>'` | `network-read` | `table` | Read spanning tree from switches and derive switch links from designated-bridge addresses. |
 | `topology-timeline` | `netrune topology timeline '<target>'` | `read-only` | `table` | Show neighbor-link history newest first. |
+| `topology-tree` | `netrune topology tree '<target>'` | `interactive-read` | `terminal` | Breadth-first text diagram of the discovered topology around one switch. |
+| `topology-update` | `netrune topology update --dry-run` | `local-write` | `text` | Write moves, confirmed replacements, retirements, filled blanks, and discovered links into your network map. Apply explicitly in the CLI with --confirm. |
 
 ## traffic
 

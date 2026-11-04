@@ -15,7 +15,7 @@ Switch/router inventory, flat-file migration, details, and bulk activity checks.
 Wireless AP inventory, AP-on-switch lookup, AP move history, unjoined WLC records, and AP timelines.
 .TP
 .B topology
-LLDP/CDP neighbor scans, topology display, topology changes, and link timelines.
+The network's topology from two sources: what discovery finds (LLDP/CDP scans, spanning tree, changes, timelines) and your own network map (import, check, update, export), merged into one picture. `netrune map` is an alias.
 .TP
 .B memory
 Relationship memory: AP attachments, IP/MAC ownership, switch ports, topology, and source confidence.
@@ -82,9 +82,6 @@ Interface and reachability monitoring. Collection is watchlist driven: only targ
 .TP
 .B path
 Inspect a bounded endpoint path across cached topology and live read-only forwarding evidence.
-.TP
-.B map
-Your own network map (switches, links, phones, APs), checked against what Netrune discovers and kept up to date from it.
 .TP
 .B excel
 Correlate your own Excel workbooks with Netrune's inventory, and build tracker workbooks.
@@ -250,7 +247,7 @@ netrune check merges - Manual device merges in force.
 netrune check morning - The daily routine: reachability, topology, realign memory, database health, filtering, the attention queue.
 .TP
 .B check-neighbours
-netrune check neighbours - What one switch sees on each port (LLDP/CDP).
+netrune check neighbours - One switch port by port: what your map says, what LLDP/CDP shows.
 .TP
 .B check-path
 netrune check path '<endpoint>' '<vlan>' - The L2/L3 path to an endpoint on a VLAN, hop by hop, with findings.
@@ -377,6 +374,9 @@ netrune device trust enroll '<target>' --fingerprint '<fingerprint>' --confirm -
 .TP
 .B device-trust-forget
 netrune device trust forget '<target>' --confirm - Remove a target from the managed SSH trust store.
+.TP
+.B device-trust-legacy
+netrune device trust legacy scan - Find the switches that only negotiate SHA-1-era SSH (no credentials sent) and, with --confirm, offer legacy algorithms to those hosts only.
 .TP
 .B device-trust-scan
 netrune device trust scan '<target>' - Retrieve SSH host keys and SHA-256 fingerprints without enrolling them.
@@ -528,30 +528,6 @@ netrune lookup mac registry refresh - Refresh all IEEE public MAC assignment CSV
 .B lookup-mac-vendor
 netrune lookup mac vendor '<mac>' - Resolve a MAC prefix from the locally installed OUI database.
 .TP
-.B map-check
-netrune map check - Compare the network map with discovered inventory and LLDP/CDP/spanning-tree links: what agrees, differs, is not seen, or is not on the map.
-.TP
-.B map-edit
-netrune map edit - Open the network map in your editor, then validate it.
-.TP
-.B map-export
-netrune map export '<file>' - Write the map as CSV, text, or a draw.io diagram coloured by a fresh check.
-.TP
-.B map-import
-netrune map import '<file>' --dry-run - Merge a text, CSV, Excel, draw.io, or Visio map into the network map. Apply explicitly in the CLI with --confirm.
-.TP
-.B map-init
-netrune map init - Write an empty map template, or with --from-network a draft from discovered switches and links.
-.TP
-.B map-path
-netrune map path - Print where the active profile keeps its network map.
-.TP
-.B map-show
-netrune map show - Summarise the operator's network map: devices per location and the last check.
-.TP
-.B map-update
-netrune map update --dry-run - Fill blanks and add discovered links (and with flags, neighbouring switches, APs, and phones) into the map file. Apply explicitly in the CLI with --confirm.
-.TP
 .B memory-device
 netrune memory device '<target>' - Show current identity relationships and history for a device.
 .TP
@@ -663,6 +639,24 @@ netrune support bundle - Create a redacted support archive without inventory, se
 .B topology-changes
 netrune topology changes - Show recorded topology changes newest first.
 .TP
+.B topology-check
+netrune topology check - Compare your network map with discovery: offline, retire, moved, replaced, renamed, different, not seen, not on the map.
+.TP
+.B topology-edit
+netrune topology edit - Open the network map in your editor, then validate it.
+.TP
+.B topology-export
+netrune topology export '<file>' - Write the map as CSV, text, or a draw.io diagram coloured by a fresh check.
+.TP
+.B topology-file
+netrune topology file - Print where the active profile keeps its network map.
+.TP
+.B topology-import
+netrune topology import '<file>' --dry-run - Merge a text, CSV, Excel, draw.io, or Visio map into your network map. Apply explicitly in the CLI with --confirm.
+.TP
+.B topology-init
+netrune topology init - Write an empty map template, or with --from-network a draft from discovered switches and links.
+.TP
 .B topology-links
 netrune topology links - Show spanning-tree derived switch links with source confidence.
 .TP
@@ -670,13 +664,19 @@ netrune topology links - Show spanning-tree derived switch links with source con
 netrune topology scan - Refresh LLDP/CDP topology.
 .TP
 .B topology-show
-netrune topology show '<target>' - Show topology, optionally querying one target.
+netrune topology show '<target>' - One picture of the topology: discovery and your network map merged, overall or port by port for one device.
 .TP
 .B topology-stp
 netrune topology stp '<target>' - Read spanning tree from switches and derive switch links from designated-bridge addresses.
 .TP
 .B topology-timeline
 netrune topology timeline '<target>' - Show neighbor-link history newest first.
+.TP
+.B topology-tree
+netrune topology tree '<target>' - Breadth-first text diagram of the discovered topology around one switch.
+.TP
+.B topology-update
+netrune topology update --dry-run - Write moves, confirmed replacements, retirements, filled blanks, and discovered links into your network map. Apply explicitly in the CLI with --confirm.
 .TP
 .B traffic-backfill
 netrune traffic backfill - Import history collected before the metrics stack existed into VictoriaMetrics.

@@ -45,6 +45,7 @@ The files named `netrune-discovery`, `netrune-control`, `netrune-probe`, `netrun
 10. [Inventory Commands](#10-inventory-commands)
 11. [Access Point Commands](#11-access-point-commands)
 12. [Topology Commands](#12-topology-commands)
+12A. [Your Network Map: Declared Topology](#12a-your-network-map-declared-topology)
 13. [Relationship Memory Commands](#13-relationship-memory-commands)
 14. [Health Commands](#14-health-commands)
 15. [Backup Commands](#15-backup-commands)
@@ -56,7 +57,6 @@ The files named `netrune-discovery`, `netrune-control`, `netrune-probe`, `netrun
 20. [Natural Ask](#20-natural-ask)
 21. [Traffic Monitoring](#21-traffic-monitoring)
 21A. [Excel Workbooks](#21a-excel-workbooks)
-21B. [Network Map](#21b-network-map)
 22. [Local Interfaces](#22-local-interfaces)
 23. [Operational Playbooks](#23-operational-playbooks)
 24. [Security Model](#24-security-model)
@@ -1671,14 +1671,21 @@ Each tuple `(local_ip, local_port, remote_name, remote_port, remote_ip)` is trea
 ### 12.2 `topology show`
 
 ```text
-netrune topology show [target]
+netrune topology show [device]
+netrune topology tree <switch>
 ```
 
-- Without a target, reads cached topology links.
-- With a target in plain mode, it may open the legacy topology view and orient a breadth-first diagram relative to `core_switch_ip`.
-- JSON paths use canonical cached state.
-
-The diagram's upstream/downstream interpretation depends on a correct configured core and complete neighbor data.
+- Without a device: switches discovered (online, OFFLINE in red), the last
+  scan, and, with a map (12A), its devices per location: how many are ok,
+  offline, or need a decision.
+- With a device: its ports, one row each, with what the map says, what
+  LLDP/CDP and the AP inventory show, and the verdict (OK, OFFLINE, MOVED,
+  NOT ON MAP, ...). Works without a map too.
+- JSON keeps the raw neighbour rows under `rows` (only the named switch's) and
+  adds the merged view under `view`.
+- `topology tree <switch>` is the breadth-first text diagram `show <target>`
+  used to open; its upstream/downstream reading depends on a correct
+  `core_switch_ip` and complete neighbour data.
 
 ### 12.3 `topology neighbors`
 
@@ -1714,6 +1721,270 @@ netrune topology timeline [target]
 ```
 
 Reads neighbor relationship events, useful for reconstructing changes around one switch or site.
+
+---
+
+## 12A. Your Network Map: Declared Topology
+
+The topology domain holds one picture of the network from two sources.
+Discovery (section 12: `topology scan`, `topology stp`) says what the
+switches report. Your network map says what you declare: which switch hangs
+off which, where each one lives, and what is plugged into its ports. Each is
+evidence about the other. The map catches what discovery cannot know (the
+switch that should be there but is dark, the cable that was moved, the
+closet a switch is in); discovery catches what the map got wrong or never
+had (a typo, a replaced switch, a new edge switch someone added).
+`netrune topology show` merges the two; `topology check` lists every
+difference; `topology update` writes what the network settled into the map.
+`netrune map ...`, the name this started under, is an alias for the same
+verbs.
+
+The map is one text file per profile:
+
+```bash
+netrune topology file        # ~/.config/netrune/profiles/<profile>/network-map.txt
+```
+
+It is yours. Netrune adds to it and fills blanks, each change marked
+`# netrune <date>`, and it never reorders or reformats what you wrote or
+deletes a line: a device that has been offline too long, or a cable that
+moved, is commented out with the reason, so it can be put back by deleting
+the leading `# `. Every write is previewed first, needs `--confirm`, backs the
+old file up to `<data dir>/map-backups/`, is read back and verified, and is
+recorded in the audit log.
+
+### 12A.1 Getting your map in: start from what you already have
+
+| You have | Do this |
+| --- | --- |
+| A Visio drawing (`.vsdx`) | `netrune topology import site.vsdx --dry-run`, then `--confirm` |
+| A draw.io / diagrams.net file | `netrune topology import site.drawio --dry-run`, then `--confirm` |
+| An Excel sheet or CSV of switches and links | `netrune topology import links.xlsx --sheet Uplinks --dry-run`, then `--confirm` |
+| A PDF or a picture of the map | Have it transcribed into the text format (12A.2); Claude can read the picture and write the file. Then `topology check`. |
+| Nothing written down | `netrune topology init --from-network --dry-run`, then without `--dry-run`: a draft of every switch and link Netrune knows, for you to add locations to and correct |
+| A partial map | Import or write what you have; `topology update --add-new` grows it one hop at a time from what you mapped |
+
+What each importer reads:
+
+- **Visio `.vsdx`** (an older `.vsd` must be re-saved as `.vsdx`): each shape
+  with text is a device; each connector glued at both ends is a cable; the
+  connector's text gives the ports (`Gi1/0/49 - Te1/1/1`: the first is the end
+  the connector starts from). Shape Data such as *IP Address*, *Serial
+  Number*, *Network Name* is read. A grouped shape is one device, whichever
+  sub-shape holds its text. The stencil (master) name says what a shape is:
+  phone, access point, printer, router, firewall, switch.
+- **draw.io**: vertices are devices, edges are cables. Port names come from
+  the edge label (`Gi1/0/1 - Gi1/0/49`) or, better, from a label at each end
+  of the edge. A container or swimlane becomes the `@location` of what is in
+  it. Custom properties on a shape (Edit Data: `ip`, `serial`, `model`,
+  `location`, `kind`) are read. Compressed and uncompressed files both work.
+  Text boxes not connected to anything (titles, notes) are ignored.
+- **CSV / Excel**: the header row is found automatically (first 30 rows). It
+  needs a device column (`Device`, `Switch`, `Hostname`, `Name`, ...) plus any
+  of: `IP`, `Location`/`Building`/`Room`, `Model`, `Serial`, `MAC`, `Port`,
+  `Connects To`/`Neighbour`/`Uplink`, `Remote Port`, `Type`, `Description`.
+  A row is a device (no port), a cable (a port and what it connects to), or
+  something plugged in (a port and a type such as `phone`). A blank device
+  cell repeats the one above, so a sheet that names each switch once per block
+  of rows works. A port range (`Gi1/0/1-24`) covers many ports.
+
+Shapes that are phones, APs, printers, cameras, or PCs become things plugged
+into a switch port, not devices of the map in their own right.
+
+Into an existing map, an import *merges*: new devices, cables, and plugged-in
+things are added; blank IP/model/serial/location fields are filled;
+`--overwrite` also replaces differing ones; nothing is removed. `--replace`
+starts the map over from the file (the old one is backed up).
+
+### 12A.2 The text format
+
+```text
+# Anything after # is a comment.
+
+[Server room]                                   # sets @location for the devices below
+SITE-A-CORE-01  192.0.2.1  model=C9500-24Y4C
+  Te1/1/1   -> SITE-A-DIST-01 Te1/1/1           # a cable: my port -> device, its port
+  Te1/1/2   -> SITE-A-DIST-02                   # far port unknown: fine
+  Te1/1/8   -> SITE-A-FW-01
+
+SITE-A-FW-01  firewall  192.0.2.254
+
+[Admin block]
+SITE-A-DIST-01  192.0.2.10  serial=FOC1234ABCD
+  Gi1/0/1-24   phone                            # 24 phones, one line
+  Gi1/0/25     ap   SITE-A-AP-012               # an AP, by name
+  Gi1/0/26     Reception printer                # kind guessed from the words
+  Gi1/0/48     -> SITE-A-ACC-01 Gi1/1/1
+  -> SITE-A-ACC-02                              # linked, local port unknown
+
+SITE-A-ACC-01  192.0.2.20  @"Admin first floor" # @location on the line itself
+SITE-A-ACC-02  192.0.2.21
+
+SITE-A-DIST-02 Gi1/0/49 -> SITE-A-ACC-03 Gi1/1/1   # a cable on a line of its own
+```
+
+The rules, all of them:
+
+- A line at the left margin is a device: `NAME [kind] [IP] [key=value ...]
+  [@location]`. `kind` is `switch` unless you write `router`, `firewall`,
+  `controller`, `server`, ... Names with spaces go in quotes.
+- An indented line under it is one of its ports. `PORT -> DEVICE [PORT]` is a
+  cable; `PORT phone|ap|printer|camera|pc [label]` is something plugged in;
+  `PORT any words` guesses the kind from the words (`printer`, `phone`,
+  `ext 2001`, a name ending in `AP12`, a Cisco phone's `SEP...` name).
+- `Gi1/0/1-24` and `1-8,10` cover many ports at once.
+- `[Location]` on its own line sets the location for the devices after it.
+- A device named only by a cable (`-> SITE-A-ACC-02`) needs no line of its
+  own; give it one when you want to record its IP or location.
+- Port spellings are compared loosely: `Gi1/0/1` = `GigabitEthernet1/0/1`,
+  Aruba's `49` = `"SWITCH port 49"`.
+
+`netrune topology edit` opens the file in `$VISUAL`/`$EDITOR` (else nano or vi),
+then reads it back and lists any line it could not understand, with its line
+number.
+
+### 12A.3 Adding many switches at once
+
+- One line per switch is enough to start; cables and ports can come later.
+  Fifty new edge switches are fifty lines:
+  `SITE-B-EDGE-14 192.0.2.114 @"Workshop 3"`.
+- Group them under `[Building]` headers instead of repeating `@location`.
+- Paste from a spreadsheet: save the rows as CSV and `topology import` them; the
+  import merges into the map you already have.
+- Let the network type it: `topology update --add-new --dry-run` lists every
+  switch next to one you mapped, with its IP, model, serial, MAC, and the
+  cable between them; `--confirm` writes them in a marked section at the end
+  of the file. Each run reaches one hop further, so it grows the map at the
+  pace you review it.
+- `topology update --attachments` fills in the APs and phones the network sees on
+  your mapped switches' ports, so you never type a phone list by hand.
+
+### 12A.4 Checking: `netrune topology check`
+
+```bash
+netrune topology check                      # the whole map
+netrune topology check SITE-A-DIST-01       # one device: its line, cables, ports
+netrune topology check --all                # also list what agrees
+netrune topology check --file plan.vsdx     # check any map file without importing it
+```
+
+Each device is matched to the inventory by serial, then MAC, then its name,
+then its IP (a typed name is more trustworthy than a typed address). Each
+cable is compared with LLDP/CDP from both ends (spanning-tree links count
+only where LLDP/CDP says nothing about the two). Each AP is compared with the
+AP inventory and the port's neighbours; each phone with the CDP/LLDP
+neighbour on that port. Then the other direction: what the network shows next
+to your mapped devices that the map does not have.
+
+| Result | Means | What to do |
+| --- | --- | --- |
+| `OK` | Map and network agree | Nothing |
+| `OFFLINE` (red) | The device (or the switch a link or port hangs off) is down; the line shows when it was last up and for how many days | Nothing yet: it stays on the map until the retire limit |
+| `RETIRE` | Offline longer than the limit (30 days; see below) and not replaced | `topology update` takes it off the map; `--no-retire` keeps it |
+| `REPLACED` | Another device took its place: the records were merged (`health review` / `inventory merge`) and the serial differs, the serial changed in place, or the identity engine proposes a successor at or above its confidence floor | Confirmed ones: `topology update` writes the new name and hardware into the map, and every line that named the old one follows. Proposed ones wait for you in `netrune health review` |
+| `RENAMED` | The same device under a new name (merged records, same hardware) | `topology update` renames it on the map |
+| `MOVED` | The network shows it somewhere else: the cable on another port, a switch that now hangs off another switch (only when it has exactly one other switch neighbour), an AP or a phone on another port | `topology update` comments the old line out (saying where it went) and writes the new one under the switch it is on now |
+| `DIFFERENT` | Both have it, a detail differs: another IP (and whose address it really is), another model, two map lines for one switch, a placeholder name such as `N/A` | Decide which is right; `--overwrite` takes the network's values |
+| `NOT SEEN` | The switch was scanned and does not show it | A cable or phone that is gone or unplugged, or a device that does not speak CDP/LLDP; a phone not seen for longer than the limit becomes `RETIRE` |
+| `NO MATCH` | A device Netrune has never discovered | Usually a typo (*did you mean ...?*), or a switch not yet scanned (`inventory scan`) |
+| `NOT ON MAP` | A cable between two mapped devices that the map lacks | `topology update` adds it |
+| `STALE` | Seen before, not in the current scan of either end | Run `topology scan` on the site network |
+| `UNKNOWN` | No evidence either way | Printers, cameras, and PCs rarely speak CDP/LLDP: `netrune lookup mac` finds them |
+| `INFO` | Switches, APs, phones next to mapped devices that are not on the map | `topology update --add-new` / `--attachments`, or ignore for a partial map |
+
+The lifecycle rules are the ones the rest of Netrune applies, not new ones:
+
+- **How long offline:** counted from the last time the device answered (the
+  health state's last ONLINE sighting), so a scan run from off the site
+  network cannot make a device look recently alive or long dead.
+- **The retire limit** is 30 days, the limit after which the Excel sync
+  treats a device as stale and the attention queue drops an identity
+  question. Change it per profile with `netrune config set
+  topology_retire_after_days 45`, or for one run with `--retire-after 45`.
+- **Replacement** evidence is the identity engine's (ADR 0007/0008): merges
+  you confirmed, a serial that changed at the same name, and continuity
+  candidates (including the neighbour-port swap: the port that saw the old
+  switch now sees the new one). A candidate is reported, never applied, until
+  you confirm it in `health review`; the next update then renames it.
+- **Moves** are only claimed where the evidence is unambiguous: a switch
+  with several switch neighbours (a distribution switch) is reported as
+  `NOT SEEN` with the neighbours it has now, not as moved.
+
+The command exits 3 when anything needs a decision or disagrees (`RETIRE`,
+`REPLACED`, `RENAMED`, `MOVED`, `DIFFERENT`, `NOT SEEN`, `NO MATCH`, `NOT ON MAP`)
+and 0 otherwise; `OFFLINE` alone does not, because the health check already raises it. The last check's result is kept,
+shown by `map show`, and put at the top of `health attention` while there are
+disagreements.
+
+The check reads only what Netrune already has; it takes about a second for
+200 switches. For current evidence, run it after `topology scan` on the site
+network, which the weekly workflow does for you.
+
+### 12A.5 Writing discoveries back: `netrune topology update`
+
+```bash
+netrune topology update --dry-run                           # the diff, nothing written
+netrune topology update --confirm
+netrune topology update --add-new --attachments --dry-run   # also grow the map
+netrune topology update --overwrite --dry-run               # take the network's values where they differ
+```
+
+In order: what the check settled (moved cables and devices, confirmed
+replacements and renames, devices past the retire limit moved, commented
+out, into a `Retired` section at the end of the file with their links
+elsewhere commented out in place, APs and phones past the limit commented
+out); then blanks filled (IP, model, serial, MAC on mapped devices; a cable's
+missing port where exactly one cable joins the two switches, written into
+your line in place); then cables between mapped devices that the map lacks.
+`--add-new`, `--attachments`, `--overwrite`, and `--no-retire` widen or narrow
+it as their names say. A second update right after the first has nothing to
+do.
+
+### 12A.6 The weekly loop
+
+The weekly workflow ends with `topology changes --since 7d` and `topology check`,
+so a week's topology work is:
+
+1. Monday: read the weekly result (`netrune workflow schedule status`, then
+   `netrune health attention`). The map line says how many items disagree.
+2. `netrune topology check`: for each `DIFFERENT`/`NOT SEEN`, decide whether the
+   map or the network is wrong.
+3. Fix the network (a cable back where it belongs), or the map
+   (`topology edit`, or `map update --overwrite --confirm` to take the network's
+   values).
+4. `netrune topology update --dry-run`, then `--confirm`, to take in what is new.
+5. Next week's check starts from a map that matches the network, so anything
+   it flags is a real change.
+
+### 12A.7 Getting the map out
+
+```bash
+netrune topology export ~/network-map.csv       # edit in Excel, bring back with map import
+netrune topology export ~/network-map.drawio    # a diagram, coloured by a fresh check
+netrune topology show                      # switches online/OFFLINE, map devices per location
+netrune topology show SITE-A-DIST-01       # its ports: what the map says, what the network shows, the verdict
+```
+
+The draw.io diagram lays devices out in rows by hops from the most connected
+one, labels both ends of each cable with its port, summarises each switch's
+phones and APs, and colours everything by a fresh check: green agrees, red
+offline or not seen, orange moved or different, purple replaced, dashed blue
+on the network but not the map, grey no evidence. With no map yet it draws
+what discovery knows.
+
+### 12A.8 Limits
+
+- A phone that does not announce itself over CDP/LLDP, a printer, a camera,
+  or a PC cannot be confirmed from neighbour data; they show `UNKNOWN`.
+  `netrune lookup mac` finds them by MAC.
+- Spanning tree knows only its own side of a link, so a link it alone shows
+  confirms that the two switches are joined, not the far port.
+- Visio containers are not read as locations (draw.io containers are); put
+  locations in Shape Data or in `[Location]` sections after the import.
+- Pictures and PDFs carry no machine-readable links; they need transcribing.
+- The map file holds your organisation's names and rooms: it lives in the
+  profile (mode 0600), travels with `profile pack`/`profile export`, and is
+  never part of a public export.
 
 ---
 
@@ -2092,6 +2363,35 @@ fingerprints exactly match independently verified values, writes the private
 store atomically, and audits the enrollment. `trust-forget` removes all aliases
 for the resolved host after confirmation and audits the removal. See section
 6.6 for the production procedure.
+
+#### Switches that only speak old SSH (`device trust legacy`)
+
+```text
+netrune device trust legacy scan [target]        # who needs it (no credentials sent)
+netrune device trust legacy scan --confirm       # offer legacy algorithms to those hosts only
+netrune device trust legacy                      # list them
+netrune device trust legacy remove <target> --confirm
+```
+
+Older switches (IOS 12.x/15.x, older AOS-S) offer only SHA-1-era key exchange
+(`diffie-hellman-group14-sha1`, `group1-sha1`, `group-exchange-sha1`), which
+current OpenSSH no longer enables. Every SSH read and backup of them then
+fails before the login prompt, however long the vault is held open; the
+weekly run's hardware, AP-port, spanning-tree, and backup steps report them
+as failed every week.
+
+`scan` probes every online device (or one target) the way only the handshake
+needs: `ssh` with strict host-key checking against an empty known-hosts file
+stops at host-key verification, right after key exchange, so no user name or
+password is ever sent and the switch logs no login attempt. A host that
+refuses modern algorithms is probed again with the legacy ones; the report
+lists what it offers and whether its host key matches the trusted one.
+`--confirm` writes those hosts to the profile's `ssh_legacy_hosts` (audited),
+and from then on the legacy key-exchange, host-key, cipher, and MAC
+algorithms are offered to those hosts only; every other host keeps
+modern-only SSH. A host whose key changed is not added: it stays failed
+closed until the key is verified and re-enrolled. `device ssh -l` still turns
+legacy on for one interactive session.
 
 ### 16.4 `device show`
 
@@ -2925,7 +3225,7 @@ Everything too slow for the morning, in one run:
 4. the week in topology: `topology changes --since 7d` (links added and
    removed, the net change, and a call-out for any scan that lost 100 or more
    links at once), then `map check`, your network map against what the scans
-   just found (section 21B); both read local state, so they run even when the
+   just found (section 12A); both read local state, so they run even when the
    SSH steps were deferred;
 5. the attention queue, which leads with the map check's result when the map
    and the network disagree.
@@ -2933,7 +3233,14 @@ Everything too slow for the morning, in one run:
 If the vault cannot be unlocked (nobody at the desk to answer Windows
 Hello), or no switch answered the reachability step (the laptop is off the
 site network), the SSH steps are marked `DEFERRED` instead of failing one
-switch at a time. The attention queue (and so your morning check) then says
+switch at a time. The SSH steps share one vault session (240 minutes),
+opened before the first of them and closed after the last, so a run asks
+once. A switch that still fails is not a credential problem; the failure
+says why (`SSH algorithms refused: the switch offers only ...` with the fix,
+`no SSH answer`, `SSH login refused`, `reached the login prompt and failed at
+or after it`, `no driver for this device`), and failed backups are kept in
+the backup history, so `health attention` and `backup history` still show
+them after the terminal is closed. The attention queue (and so your morning check) then says
 `weekly workflow: ... waiting since ...; run: netrune workflow weekly --resume`.
 
 #### Scheduling the weekly run and the daily morning check
@@ -4444,235 +4751,6 @@ netrune excel sync ~/network-tracker.xlsx --sheet Inventory --add-missing \
   --fields hostname,ip,manufacturer,platform,model,serial,mac,status,last_seen --confirm
 ```
 
-## 21B. Network Map
-
-Everything else Netrune knows it *discovered*: LLDP/CDP neighbours, spanning
-tree, controller polls, MAC tables. The network map is what you *declare*:
-your own picture of which switch hangs off which, where each one lives, and
-what is plugged into its ports. Each is evidence about the other. The map
-catches what discovery cannot know (the switch that should be there but is
-dark, the cable that was moved, the closet a switch is in); discovery catches
-what the map got wrong or never had (a typo, a replaced switch, a new edge
-switch someone added). `netrune map` keeps the two apart and compares them.
-
-The map is one text file per profile:
-
-```bash
-netrune map path        # ~/.config/netrune/profiles/<profile>/network-map.txt
-```
-
-It is yours. Netrune adds to it (each addition marked `# netrune <date>`) and
-fills blanks, but never deletes, reorders, or reformats what you wrote. Every
-write is previewed first, needs `--confirm`, backs the old file up to
-`<data dir>/map-backups/`, is read back and verified, and is recorded in the
-audit log.
-
-### 21B.1 Getting your map in: start from what you already have
-
-| You have | Do this |
-| --- | --- |
-| A Visio drawing (`.vsdx`) | `netrune map import site.vsdx --dry-run`, then `--confirm` |
-| A draw.io / diagrams.net file | `netrune map import site.drawio --dry-run`, then `--confirm` |
-| An Excel sheet or CSV of switches and links | `netrune map import links.xlsx --sheet Uplinks --dry-run`, then `--confirm` |
-| A PDF or a picture of the map | Have it transcribed into the text format (21B.2); Claude can read the picture and write the file. Then `map check`. |
-| Nothing written down | `netrune map init --from-network --dry-run`, then without `--dry-run`: a draft of every switch and link Netrune knows, for you to add locations to and correct |
-| A partial map | Import or write what you have; `map update --add-new` grows it one hop at a time from what you mapped |
-
-What each importer reads:
-
-- **Visio `.vsdx`** (an older `.vsd` must be re-saved as `.vsdx`): each shape
-  with text is a device; each connector glued at both ends is a cable; the
-  connector's text gives the ports (`Gi1/0/49 - Te1/1/1`: the first is the end
-  the connector starts from). Shape Data such as *IP Address*, *Serial
-  Number*, *Network Name* is read. A grouped shape is one device, whichever
-  sub-shape holds its text. The stencil (master) name says what a shape is:
-  phone, access point, printer, router, firewall, switch.
-- **draw.io**: vertices are devices, edges are cables. Port names come from
-  the edge label (`Gi1/0/1 - Gi1/0/49`) or, better, from a label at each end
-  of the edge. A container or swimlane becomes the `@location` of what is in
-  it. Custom properties on a shape (Edit Data: `ip`, `serial`, `model`,
-  `location`, `kind`) are read. Compressed and uncompressed files both work.
-  Text boxes not connected to anything (titles, notes) are ignored.
-- **CSV / Excel**: the header row is found automatically (first 30 rows). It
-  needs a device column (`Device`, `Switch`, `Hostname`, `Name`, ...) plus any
-  of: `IP`, `Location`/`Building`/`Room`, `Model`, `Serial`, `MAC`, `Port`,
-  `Connects To`/`Neighbour`/`Uplink`, `Remote Port`, `Type`, `Description`.
-  A row is a device (no port), a cable (a port and what it connects to), or
-  something plugged in (a port and a type such as `phone`). A blank device
-  cell repeats the one above, so a sheet that names each switch once per block
-  of rows works. A port range (`Gi1/0/1-24`) covers many ports.
-
-Shapes that are phones, APs, printers, cameras, or PCs become things plugged
-into a switch port, not devices of the map in their own right.
-
-Into an existing map, an import *merges*: new devices, cables, and plugged-in
-things are added; blank IP/model/serial/location fields are filled;
-`--overwrite` also replaces differing ones; nothing is removed. `--replace`
-starts the map over from the file (the old one is backed up).
-
-### 21B.2 The text format
-
-```text
-# Anything after # is a comment.
-
-[Server room]                                   # sets @location for the devices below
-SITE-A-CORE-01  192.0.2.1  model=C9500-24Y4C
-  Te1/1/1   -> SITE-A-DIST-01 Te1/1/1           # a cable: my port -> device, its port
-  Te1/1/2   -> SITE-A-DIST-02                   # far port unknown: fine
-  Te1/1/8   -> SITE-A-FW-01
-
-SITE-A-FW-01  firewall  192.0.2.254
-
-[Admin block]
-SITE-A-DIST-01  192.0.2.10  serial=FOC1234ABCD
-  Gi1/0/1-24   phone                            # 24 phones, one line
-  Gi1/0/25     ap   SITE-A-AP-012               # an AP, by name
-  Gi1/0/26     Reception printer                # kind guessed from the words
-  Gi1/0/48     -> SITE-A-ACC-01 Gi1/1/1
-  -> SITE-A-ACC-02                              # linked, local port unknown
-
-SITE-A-ACC-01  192.0.2.20  @"Admin first floor" # @location on the line itself
-SITE-A-ACC-02  192.0.2.21
-
-SITE-A-DIST-02 Gi1/0/49 -> SITE-A-ACC-03 Gi1/1/1   # a cable on a line of its own
-```
-
-The rules, all of them:
-
-- A line at the left margin is a device: `NAME [kind] [IP] [key=value ...]
-  [@location]`. `kind` is `switch` unless you write `router`, `firewall`,
-  `controller`, `server`, ... Names with spaces go in quotes.
-- An indented line under it is one of its ports. `PORT -> DEVICE [PORT]` is a
-  cable; `PORT phone|ap|printer|camera|pc [label]` is something plugged in;
-  `PORT any words` guesses the kind from the words (`printer`, `phone`,
-  `ext 2001`, a name ending in `AP12`, a Cisco phone's `SEP...` name).
-- `Gi1/0/1-24` and `1-8,10` cover many ports at once.
-- `[Location]` on its own line sets the location for the devices after it.
-- A device named only by a cable (`-> SITE-A-ACC-02`) needs no line of its
-  own; give it one when you want to record its IP or location.
-- Port spellings are compared loosely: `Gi1/0/1` = `GigabitEthernet1/0/1`,
-  Aruba's `49` = `"SWITCH port 49"`.
-
-`netrune map edit` opens the file in `$VISUAL`/`$EDITOR` (else nano or vi),
-then reads it back and lists any line it could not understand, with its line
-number.
-
-### 21B.3 Adding many switches at once
-
-- One line per switch is enough to start; cables and ports can come later.
-  Fifty new edge switches are fifty lines:
-  `SITE-B-EDGE-14 192.0.2.114 @"Workshop 3"`.
-- Group them under `[Building]` headers instead of repeating `@location`.
-- Paste from a spreadsheet: save the rows as CSV and `map import` them; the
-  import merges into the map you already have.
-- Let the network type it: `map update --add-new --dry-run` lists every
-  switch next to one you mapped, with its IP, model, serial, MAC, and the
-  cable between them; `--confirm` writes them in a marked section at the end
-  of the file. Each run reaches one hop further, so it grows the map at the
-  pace you review it.
-- `map update --attachments` fills in the APs and phones the network sees on
-  your mapped switches' ports, so you never type a phone list by hand.
-
-### 21B.4 Checking: `netrune map check`
-
-```bash
-netrune map check                      # the whole map
-netrune map check SITE-A-DIST-01       # one device: its line, cables, ports
-netrune map check --all                # also list what agrees
-netrune map check --file plan.vsdx     # check any map file without importing it
-```
-
-Each device is matched to the inventory by serial, then MAC, then its name,
-then its IP (a typed name is more trustworthy than a typed address). Each
-cable is compared with LLDP/CDP from both ends (spanning-tree links count
-only where LLDP/CDP says nothing about the two). Each AP is compared with the
-AP inventory and the port's neighbours; each phone with the CDP/LLDP
-neighbour on that port. Then the other direction: what the network shows next
-to your mapped devices that the map does not have.
-
-| Result | Means | What to do |
-| --- | --- | --- |
-| `OK` | Map and network agree | Nothing |
-| `DIFFERENT` | Both have it, details differ: a cable on another port, a port that leads elsewhere, another IP, a different serial (*replaced?*), another AP on the port, two map lines for one switch | Decide which is right. Fix the map (`map update --overwrite` takes the network's values), or fix the network |
-| `NOT SEEN` | The switch was scanned and does not show it | A cable or phone that is gone, unplugged, or never there; or a device that does not speak CDP/LLDP |
-| `NO MATCH` | A device Netrune has never discovered | Usually a typo (the line says *did you mean ...?*), or a switch not yet scanned (`inventory scan`) |
-| `NOT ON MAP` | A cable between two mapped devices that the map lacks | `map update` adds it |
-| `STALE` | Seen before, not in the current scan of either end | Run `topology scan` on the site network |
-| `UNKNOWN` | No evidence either way | Printers, cameras, and PCs rarely speak CDP/LLDP: `netrune lookup mac` finds them |
-| `INFO` | Switches, APs, phones next to mapped devices that are not on the map | `map update --add-new` / `--attachments`, or ignore for a partial map |
-
-The command exits 3 when anything disagrees (`DIFFERENT`, `NOT SEEN`,
-`NO MATCH`, `NOT ON MAP`) and 0 otherwise. The last check's result is kept,
-shown by `map show`, and put at the top of `health attention` while there are
-disagreements.
-
-The check reads only what Netrune already has; it takes about a second for
-200 switches. For current evidence, run it after `topology scan` on the site
-network, which the weekly workflow does for you.
-
-### 21B.5 Writing discoveries back: `netrune map update`
-
-```bash
-netrune map update --dry-run                           # the diff, nothing written
-netrune map update --confirm
-netrune map update --add-new --attachments --dry-run   # also grow the map
-netrune map update --overwrite --dry-run               # take the network's values where they differ
-```
-
-By default it fills only blanks: IP, model, serial, and MAC on mapped
-devices; a cable's missing port where exactly one cable joins the two
-switches (written into your line in place, keeping your spacing and comment);
-and cables between mapped devices that the map lacks. `--add-new`,
-`--attachments`, and `--overwrite` widen it as their names say. It never
-removes anything: a `NOT SEEN` cable stays on the map until you decide.
-
-### 21B.6 The weekly loop
-
-The weekly workflow ends with `topology changes --since 7d` and `map check`,
-so a week's topology work is:
-
-1. Monday: read the weekly result (`netrune workflow schedule status`, then
-   `netrune health attention`). The map line says how many items disagree.
-2. `netrune map check`: for each `DIFFERENT`/`NOT SEEN`, decide whether the
-   map or the network is wrong.
-3. Fix the network (a cable back where it belongs), or the map
-   (`map edit`, or `map update --overwrite --confirm` to take the network's
-   values).
-4. `netrune map update --dry-run`, then `--confirm`, to take in what is new.
-5. Next week's check starts from a map that matches the network, so anything
-   it flags is a real change.
-
-### 21B.7 Getting the map out
-
-```bash
-netrune map export ~/network-map.csv       # edit in Excel, bring back with map import
-netrune map export ~/network-map.drawio    # a diagram, coloured by a fresh check
-netrune map show                           # devices per location, last check
-netrune map show SITE-A-DIST-01            # one device and what links to it
-```
-
-The draw.io diagram lays devices out in rows by hops from the most connected
-one, labels both ends of each cable with its port, summarises each switch's
-phones and APs, and colours everything by a fresh check: green agrees, red
-not seen, orange different, dashed blue on the network but not the map, grey
-no evidence.
-
-### 21B.8 Limits
-
-- A phone that does not announce itself over CDP/LLDP, a printer, a camera,
-  or a PC cannot be confirmed from neighbour data; they show `UNKNOWN`.
-  `netrune lookup mac` finds them by MAC.
-- Spanning tree knows only its own side of a link, so a link it alone shows
-  confirms that the two switches are joined, not the far port.
-- Visio containers are not read as locations (draw.io containers are); put
-  locations in Shape Data or in `[Location]` sections after the import.
-- Pictures and PDFs carry no machine-readable links; they need transcribing.
-- The map file holds your organisation's names and rooms: it lives in the
-  profile (mode 0600), travels with `profile pack`/`profile export`, and is
-  never part of a public export.
-
----
-
 ## 22. Local Interfaces
 
 Netrune opens no listening socket. Every interface is a local process reading
@@ -5817,12 +5895,12 @@ netrune topology scan
 netrune topology show [target]
 netrune topology neighbors [target]
 netrune topology changes [--since 7d]
-netrune map check [device]
-netrune map update --dry-run | --confirm
-netrune map import <file.vsdx|.drawio|.xlsx|.csv|.txt> --dry-run
-netrune map init --from-network --dry-run
-netrune map edit
-netrune map export <file.drawio|.csv>
+netrune topology check [device]
+netrune topology update --dry-run | --confirm
+netrune topology import <file.vsdx|.drawio|.xlsx|.csv|.txt> --dry-run
+netrune topology init --from-network --dry-run
+netrune topology edit
+netrune topology export <file.drawio|.csv>
 netrune workflow schedule status
 netrune memory refresh
 netrune memory switch <switch>

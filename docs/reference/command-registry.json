@@ -1367,7 +1367,7 @@
       "args": [],
       "cancellable": true,
       "command": "netrune check neighbours",
-      "description": "What one switch sees on each port (LLDP/CDP).",
+      "description": "One switch port by port: what your map says, what LLDP/CDP shows.",
       "domain": "check",
       "examples": [],
       "id": "check-neighbours",
@@ -2534,6 +2534,29 @@
       "safety_class": "local-write",
       "state_effects": [
         "local-state"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune device trust legacy scan",
+      "description": "Find the switches that only negotiate SHA-1-era SSH (no credentials sent) and, with --confirm, offer legacy algorithms to those hosts only.",
+      "domain": "device",
+      "examples": [],
+      "id": "device-trust-legacy",
+      "label": "Legacy SSH per host",
+      "output_type": "table",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "network-read",
+      "state_effects": [
+        "ssh_legacy_hosts",
+        "audit_events"
       ],
       "timeout_seconds": 0,
       "writes_local": true
@@ -4199,199 +4222,6 @@
       "writes_local": false
     },
     {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map check",
-      "description": "Compare the network map with discovered inventory and LLDP/CDP/spanning-tree links: what agrees, differs, is not seen, or is not on the map.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-check",
-      "label": "Check network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": true,
-      "safety_class": "read-only",
-      "state_effects": [],
-      "timeout_seconds": 0,
-      "writes_local": false
-    },
-    {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map edit",
-      "description": "Open the network map in your editor, then validate it.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-edit",
-      "label": "Edit network map",
-      "output_type": "terminal",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": false,
-      "safety_class": "local-write",
-      "state_effects": [
-        "network map file",
-        "audit_events"
-      ],
-      "timeout_seconds": 0,
-      "writes_local": true
-    },
-    {
-      "arg_schema": [
-        {
-          "label": "File",
-          "name": "file",
-          "required": true,
-          "type": "text"
-        }
-      ],
-      "args": [
-        "file"
-      ],
-      "cancellable": true,
-      "command": "netrune map export '<file>'",
-      "description": "Write the map as CSV, text, or a draw.io diagram coloured by a fresh check.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-export",
-      "label": "Export network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": false,
-      "safety_class": "local-write",
-      "state_effects": [
-        "export file",
-        "audit_events"
-      ],
-      "timeout_seconds": 0,
-      "writes_local": true
-    },
-    {
-      "arg_schema": [
-        {
-          "label": "File",
-          "name": "file",
-          "required": true,
-          "type": "text"
-        }
-      ],
-      "args": [
-        "file"
-      ],
-      "cancellable": true,
-      "command": "netrune map import '<file>' --dry-run",
-      "description": "Merge a text, CSV, Excel, draw.io, or Visio map into the network map. Apply explicitly in the CLI with --confirm.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-import",
-      "label": "Import network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "warning",
-      "run_supported": false,
-      "safety_class": "local-write",
-      "state_effects": [
-        "network map file",
-        "audit_events"
-      ],
-      "timeout_seconds": 0,
-      "writes_local": true
-    },
-    {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map init",
-      "description": "Write an empty map template, or with --from-network a draft from discovered switches and links.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-init",
-      "label": "Start network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": false,
-      "safety_class": "local-write",
-      "state_effects": [
-        "network map file",
-        "audit_events"
-      ],
-      "timeout_seconds": 0,
-      "writes_local": true
-    },
-    {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map path",
-      "description": "Print where the active profile keeps its network map.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-path",
-      "label": "Network map path",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": true,
-      "safety_class": "read-only",
-      "state_effects": [],
-      "timeout_seconds": 0,
-      "writes_local": false
-    },
-    {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map show",
-      "description": "Summarise the operator's network map: devices per location and the last check.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-show",
-      "label": "Show network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "safe",
-      "run_supported": true,
-      "safety_class": "read-only",
-      "state_effects": [],
-      "timeout_seconds": 0,
-      "writes_local": false
-    },
-    {
-      "arg_schema": [],
-      "args": [],
-      "cancellable": true,
-      "command": "netrune map update --dry-run",
-      "description": "Fill blanks and add discovered links (and with flags, neighbouring switches, APs, and phones) into the map file. Apply explicitly in the CLI with --confirm.",
-      "domain": "map",
-      "examples": [],
-      "id": "map-update",
-      "label": "Update network map",
-      "output_type": "text",
-      "preview_supported": true,
-      "read_only": true,
-      "risk_level": "warning",
-      "run_supported": false,
-      "safety_class": "local-write",
-      "state_effects": [
-        "network map file",
-        "audit_events"
-      ],
-      "timeout_seconds": 0,
-      "writes_local": true
-    },
-    {
       "arg_schema": [
         {
           "label": "Target",
@@ -5470,6 +5300,156 @@
       "arg_schema": [],
       "args": [],
       "cancellable": true,
+      "command": "netrune topology check",
+      "description": "Compare your network map with discovery: offline, retire, moved, replaced, renamed, different, not seen, not on the map.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-check",
+      "label": "Check topology map",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": true,
+      "safety_class": "read-only",
+      "state_effects": [],
+      "timeout_seconds": 0,
+      "writes_local": false
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune topology edit",
+      "description": "Open the network map in your editor, then validate it.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-edit",
+      "label": "Edit network map",
+      "output_type": "terminal",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "local-write",
+      "state_effects": [
+        "network map file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [
+        {
+          "label": "File",
+          "name": "file",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "file"
+      ],
+      "cancellable": true,
+      "command": "netrune topology export '<file>'",
+      "description": "Write the map as CSV, text, or a draw.io diagram coloured by a fresh check.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-export",
+      "label": "Export topology",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "local-write",
+      "state_effects": [
+        "export file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune topology file",
+      "description": "Print where the active profile keeps its network map.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-file",
+      "label": "Network map file",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": true,
+      "safety_class": "read-only",
+      "state_effects": [],
+      "timeout_seconds": 0,
+      "writes_local": false
+    },
+    {
+      "arg_schema": [
+        {
+          "label": "File",
+          "name": "file",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "file"
+      ],
+      "cancellable": true,
+      "command": "netrune topology import '<file>' --dry-run",
+      "description": "Merge a text, CSV, Excel, draw.io, or Visio map into your network map. Apply explicitly in the CLI with --confirm.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-import",
+      "label": "Import network map",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "warning",
+      "run_supported": false,
+      "safety_class": "local-write",
+      "state_effects": [
+        "network map file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune topology init",
+      "description": "Write an empty map template, or with --from-network a draft from discovered switches and links.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-init",
+      "label": "Start network map",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "local-write",
+      "state_effects": [
+        "network map file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
       "command": "netrune topology links",
       "description": "Show spanning-tree derived switch links with source confidence.",
       "domain": "topology",
@@ -5524,7 +5504,7 @@
       ],
       "cancellable": true,
       "command": "netrune topology show '<target>'",
-      "description": "Show topology, optionally querying one target.",
+      "description": "One picture of the topology: discovery and your network map merged, overall or port by port for one device.",
       "domain": "topology",
       "examples": [],
       "id": "topology-show",
@@ -5534,7 +5514,7 @@
       "read_only": true,
       "risk_level": "safe",
       "run_supported": true,
-      "safety_class": "network-read",
+      "safety_class": "read-only",
       "state_effects": [],
       "timeout_seconds": 0,
       "writes_local": false
@@ -5601,6 +5581,59 @@
       "state_effects": [],
       "timeout_seconds": 0,
       "writes_local": false
+    },
+    {
+      "arg_schema": [
+        {
+          "label": "Target",
+          "name": "target",
+          "placeholder": "hostname, IP, or site token",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "target"
+      ],
+      "cancellable": true,
+      "command": "netrune topology tree '<target>'",
+      "description": "Breadth-first text diagram of the discovered topology around one switch.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-tree",
+      "label": "Topology tree",
+      "output_type": "terminal",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "interactive-read",
+      "state_effects": [],
+      "timeout_seconds": 0,
+      "writes_local": false
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune topology update --dry-run",
+      "description": "Write moves, confirmed replacements, retirements, filled blanks, and discovered links into your network map. Apply explicitly in the CLI with --confirm.",
+      "domain": "topology",
+      "examples": [],
+      "id": "topology-update",
+      "label": "Update topology map",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "warning",
+      "run_supported": false,
+      "safety_class": "local-write",
+      "state_effects": [
+        "network map file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
     },
     {
       "arg_schema": [],

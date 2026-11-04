@@ -72,7 +72,7 @@ CHECKS: Tuple[Check, ...] = (
     Check("link-changes", "links", ("topology", "changes"), "",
           "Links that appeared or disappeared, newest first.", "none", "instant"),
     Check("neighbours", "links", ("topology", "show"), "[switch]",
-          "What one switch sees on each port (LLDP/CDP).", "none", "instant"),
+          "One switch port by port: what your map says, what LLDP/CDP shows.", "none", "instant"),
     Check("uplinks", "links", ("topology", "stp", "{1}"), "<switch>",
           "Live spanning tree on a switch: root, blocked ports, which ports are uplinks.", "SSH", "seconds"),
     Check("topology-refresh", "links", ("topology", "scan"), "",

@@ -91,10 +91,235 @@ class DeviceCommandsMixin:
             with contextlib.suppress(OSError):
                 staged.unlink()
 
+    # The same lists netops-lib.sh _build_ssh_opts offers to a legacy host.
+    LEGACY_SSH_ALGORITHMS = {
+        "KexAlgorithms": ("diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1"),
+        "HostKeyAlgorithms": ("ssh-rsa", "ssh-dss"),
+        "Ciphers": ("aes128-cbc", "aes192-cbc", "aes256-cbc", "3des-cbc"),
+        "MACs": ("hmac-sha1", "hmac-sha1-96", "hmac-md5", "hmac-md5-96"),
+    }
+
+    def legacy_ssh_hosts_file(self) -> Path:
+        return Path(self.paths.config_dir) / "ssh_legacy_hosts"
+
+    def legacy_ssh_hosts(self) -> Dict[str, str]:
+        """host -> its note, from the profile's ssh_legacy_hosts."""
+        hosts: Dict[str, str] = {}
+        with contextlib.suppress(OSError):
+            for line in self.legacy_ssh_hosts_file().read_text(encoding="utf-8").splitlines():
+                body, _, note = line.partition("#")
+                if body.split():
+                    hosts[body.split()[0]] = note.strip()
+        return hosts
+
+    def _legacy_ssh_options(self) -> List[str]:
+        options: List[str] = []
+        for option, names in self.LEGACY_SSH_ALGORITHMS.items():
+            query = {"KexAlgorithms": "kex", "HostKeyAlgorithms": "key", "Ciphers": "cipher", "MACs": "mac"}[option]
+            try:
+                supported = set(subprocess.run(["ssh", "-Q", query], capture_output=True, text=True, timeout=5).stdout.split())
+            except (OSError, subprocess.TimeoutExpired):
+                supported = set()
+            usable = [name for name in names if name in supported]
+            if usable:
+                options += ["-o", f"{option}=+{','.join(usable)}"]
+        return options
+
+    def ssh_negotiation(self, host: str, *, legacy: bool = False, timeout: int = 6,
+                        legacy_options: Optional[List[str]] = None) -> Dict[str, str]:
+        """How far an SSH connection to `host` gets, without credentials.
+
+        An empty known-hosts file with strict checking makes ssh stop right
+        after key exchange, at host-key verification, so no user name or
+        password is ever sent: the switch sees a handshake, not a login.
+        Returns state negotiated | negotiation-failed | unreachable, the
+        server's offer when it refused ours, and its host-key fingerprint.
+        """
+        command = ["ssh", "-v", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout}", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "LogLevel=VERBOSE"]
+        if legacy:
+            command += legacy_options if legacy_options is not None else self._legacy_ssh_options()
+        command += [f"netrune-probe@{host}", "true"]
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 6, stdin=subprocess.DEVNULL)
+            text = done.stdout + done.stderr
+        except subprocess.TimeoutExpired:
+            return {"state": "unreachable", "offer": "", "fingerprint": "", "kind": "", "detail": "timed out"}
+        except OSError as exc:
+            return {"state": "unreachable", "offer": "", "fingerprint": "", "kind": "", "detail": str(exc)}
+        key = re.search(r"Server host key: (\S+) (SHA256:\S+)", text)
+        if key:
+            return {"state": "negotiated", "offer": "", "fingerprint": key.group(2), "key_type": key.group(1), "kind": "", "detail": ""}
+        refused = re.search(r"Unable to negotiate with \S+ port \d+: no matching (\S+(?: \S+)?) (?:method|type)? ?found\. Their offer: (\S+)", text)
+        if refused or "Unable to negotiate" in text:
+            kind = refused.group(1) if refused else "algorithm"
+            offer = refused.group(2) if refused else ""
+            return {"state": "negotiation-failed", "offer": offer, "fingerprint": "", "kind": kind, "detail": f"no matching {kind}"}
+        reason = next((line.strip() for line in text.splitlines()
+                       if re.search(r"(?i)connection (refused|timed out|closed|reset)|no route|could not resolve|protocol major versions", line)), "")
+        reason = re.sub(r"^debug\d: ", "", reason)
+        return {"state": "unreachable", "offer": "", "fingerprint": "", "kind": "", "detail": reason[:160] or f"exit {done.returncode}"}
+
+    def explain_ssh_failure(self, host: str, text: str = "", *, platform: str = "") -> str:
+        """Why an SSH read or backup of `host` failed, in words an operator
+        can act on. Batch reads discard ssh's own error text, so when the
+        output names no cause the host is probed (without credentials, see
+        ssh_negotiation) to tell a cipher mismatch from a closed port from a
+        failure at or after login."""
+        clean = " ".join(str(text or "").split())
+        legacy_fix = "netrune device trust legacy scan --confirm"
+        if re.search(r"(?i)no matching (key exchange|host key|cipher|mac)|unable to negotiate", clean):
+            offer = re.search(r"Their offer: (\S+)", clean)
+            return f"SSH algorithms refused: the switch offers only {offer.group(1) if offer else 'legacy algorithms'}; fix: {legacy_fix}"
+        if re.search(r"(?i)remote host identification has changed|host key verification failed", clean):
+            return f"SSH host key changed or untrusted; verify it: netrune device trust scan {host}"
+        if re.search(r"(?i)permission denied|authentication failed|access denied|login incorrect|bad password", clean):
+            return "SSH login refused: check this switch's account and password"
+        if re.search(r"(?i)no (neighbour|neighbor|backup|inventory) command for|no driver", clean):
+            return clean
+        if str(platform).strip().lower() in {"unknown", "n/a"}:
+            return f"no driver for this device (platform unknown): identify it with netrune inventory scan {host}, or netrune inventory forget {host}"
+        probe = self.ssh_negotiation(host)
+        if probe["state"] == "negotiation-failed":
+            if host in self.legacy_ssh_hosts():
+                return f"SSH algorithms refused even with legacy ones (offer {probe['offer'] or '?'}); the switch may need an SSH upgrade"
+            return f"SSH algorithms refused: the switch offers only {probe['offer'] or 'legacy algorithms'}; fix: {legacy_fix}"
+        if probe["state"] == "unreachable":
+            return f"no SSH answer ({probe['detail']})"
+        return (clean[:200] + " -- " if clean else "") + "SSH reached the login prompt and failed at or after it: check the account on this switch, or its CLI prompt"
+
+    def device_trust_legacy(self, args: List[str], opts: GlobalOptions) -> int:
+        """`device trust legacy [scan [target] | remove <target>]`: which
+        switches get SHA-1-era SSH algorithms, found by looking rather than
+        by switching them on for the whole fleet."""
+        from netops_platform.core import CONFIRM_REQUIRED, SUCCESS, VALIDATION, GlobalOptions, fmt_time, now
+        usage = "netrune device trust legacy [scan [target] | remove <target>] [--confirm]"
+        verb = args[0].lower() if args else "status"
+        rest = [item for item in args[1:] if item]
+        unknown = [item for item in rest if item.startswith("--")]
+        if unknown:
+            return self.usage_error("device", "trust-legacy", opts, f"Unknown option: {unknown[0]}", usage, VALIDATION)
+        current = self.legacy_ssh_hosts()
+        path = self.legacy_ssh_hosts_file()
+        names = {str(row.get("ip")): str(row.get("hostname") or "") for row in self.state.rows("SELECT ip,hostname FROM devices")}
+        if verb in {"status", "list", "show"}:
+            rows = [{"host": host, "name": names.get(host, ""), "note": note} for host, note in sorted(current.items())]
+            text = (f"{len(rows)} host(s) get legacy SSH algorithms ({path}):\n" + self.render_table(rows, ["host", "name", "note"])
+                    if rows else f"No host gets legacy SSH algorithms. Find the ones that need them: netrune device trust legacy scan")
+            self.emit({"ok": True, "path": str(path), "hosts": rows}, opts, text)
+            return SUCCESS
+        actor = os.environ.get("SUDO_USER") or os.environ.get("USER") or str(os.getuid())
+        if verb == "remove":
+            if len(rest) != 1:
+                return self.usage_error("device", "trust-legacy", opts, "Name the one host to remove.", usage, VALIDATION)
+            try:
+                label, host = self._trust_target(rest[0])
+            except ValueError as exc:
+                return self.usage_error("device", "trust-legacy", opts, str(exc), usage, VALIDATION)
+            if host not in current:
+                self.emit({"ok": True, "host": host, "removed": False}, opts, f"{label} ({host}) does not get legacy SSH algorithms.")
+                return SUCCESS
+            if not opts.confirm:
+                self.emit({"ok": True, "dry_run": True, "host": host}, opts, f"Would stop offering legacy SSH algorithms to {label} ({host}). Re-run with --confirm.")
+                return SUCCESS if opts.dry_run else CONFIRM_REQUIRED
+            current.pop(host)
+            self._write_legacy_hosts(current)
+            self.state.record_audit_event("ssh_legacy", "device-trust-legacy-remove", actor=actor, actor_uid=os.getuid(), target=host, result="success")
+            self.emit({"ok": True, "host": host, "removed": True}, opts, f"{label} ({host}) no longer gets legacy SSH algorithms.")
+            return SUCCESS
+        if verb != "scan":
+            return self.usage_error("device", "trust-legacy", opts, f"Unknown legacy SSH action: {verb}", usage, VALIDATION)
+        if len(rest) > 1:
+            return self.usage_error("device", "trust-legacy", opts, "Scan one target, or every online switch with none.", usage, VALIDATION)
+        if rest:
+            try:
+                label, host = self._trust_target(rest[0])
+            except ValueError as exc:
+                return self.usage_error("device", "trust-legacy", opts, str(exc), usage, VALIDATION)
+            targets = [(host, label)]
+        else:
+            targets = [(str(row["ip"]), str(row.get("hostname") or row["ip"])) for row in self.state.rows(
+                "SELECT ip,hostname FROM devices WHERE UPPER(COALESCE(status,''))!='OFFLINE' ORDER BY hostname,ip")]
+        legacy_options = self._legacy_ssh_options()
+        trusted = {row["host"]: row["fingerprint"] for row in self._known_host_rows([])}
+
+        def probe(target: Tuple[str, str]) -> Dict[str, Any]:
+            host, label = target
+            first = self.ssh_negotiation(host)
+            row = {"host": host, "name": label, "result": "", "offer": first.get("offer", ""), "host_key": "", "detail": ""}
+            if first["state"] == "negotiated":
+                row["result"] = "modern"
+            elif first["state"] == "unreachable":
+                row.update(result="unreachable", detail=first["detail"])
+            else:
+                second = self.ssh_negotiation(host, legacy=True, legacy_options=legacy_options)
+                if second["state"] == "negotiated":
+                    known = trusted.get(host)
+                    row["result"] = "needs legacy"
+                    row["host_key"] = ("matches the trusted key" if known == second["fingerprint"]
+                                       else "not yet trusted" if not known else "CHANGED from the trusted key")
+                    row["fingerprint"] = second["fingerprint"]
+                else:
+                    row.update(result="legacy does not help", detail=second.get("detail") or first.get("detail"))
+            return row
+
+        self.live_log("ssh", f"probing SSH negotiation on {len(targets)} host(s), no credentials sent")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(32, len(targets)))) as pool:
+            rows = list(pool.map(probe, targets))
+        needs = [row for row in rows if row["result"] == "needs legacy"]
+        # A changed host key is a trust problem (ADR 0004), not a cipher one:
+        # it stays failed closed until the operator re-enrolls the key.
+        addable = [row for row in needs if not row["host_key"].startswith("CHANGED") and row["host"] not in current]
+        counts = {result: sum(1 for row in rows if row["result"] == result) for result in ("modern", "needs legacy", "legacy does not help", "unreachable")}
+        lines = [f"SSH negotiation on {len(rows)} host(s) (no credentials sent): " + ", ".join(f"{count} {result}" for result, count in counts.items() if count)]
+        shown = [row for row in rows if row["result"] != "modern"]
+        if shown:
+            lines.append(self.render_table(shown, ["host", "name", "result", "offer", "host_key"]))
+        for row in needs:
+            if row["host_key"].startswith("CHANGED"):
+                lines.append(f"{row['name']} ({row['host']}): its host key changed; it is not added. Verify it, then: netrune device trust enroll {row['host']} --fingerprint {row.get('fingerprint')}")
+        payload = {"ok": True, "path": str(path), "rows": rows, "counts": counts, "to_add": [row["host"] for row in addable]}
+        if not addable:
+            lines.append("Nothing to add." if not needs else "Every host that needs legacy algorithms already gets them.")
+            self.emit(payload, opts, "\n".join(lines))
+            return SUCCESS
+        if not opts.confirm:
+            lines.append(f"Nothing written. Re-run with --confirm to offer SHA-1-era algorithms to these {len(addable)} host(s) only "
+                         f"(written to {path}); every other host keeps modern-only SSH.")
+            self.emit({**payload, "requires_confirm": True}, opts, "\n".join(lines))
+            return SUCCESS if opts.dry_run else CONFIRM_REQUIRED
+        stamp = fmt_time(now())[:10]
+        for row in addable:
+            current[row["host"]] = f"{row['name']}: offers {row['offer'] or 'legacy algorithms only'} ({stamp})"
+        self._write_legacy_hosts(current)
+        self.state.record_audit_event("ssh_legacy", "device-trust-legacy-add", actor=actor, actor_uid=os.getuid(), target=",".join(row["host"] for row in addable),
+                                      result="success", detail={"hosts": [{k: row.get(k) for k in ("host", "name", "offer", "host_key")} for row in addable]})
+        lines.append(f"{len(addable)} host(s) now get legacy SSH algorithms ({path}); undo one with: netrune device trust legacy remove <host> --confirm")
+        self.emit({**payload, "added": [row["host"] for row in addable]}, opts, "\n".join(lines))
+        return SUCCESS
+
+    def _write_legacy_hosts(self, hosts: Dict[str, str]) -> None:
+        path = self.legacy_ssh_hosts_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = ["# Hosts that only speak SHA-1-era SSH (written by netrune device trust legacy scan --confirm).",
+                "# Legacy key exchange, host-key, cipher, and MAC algorithms are offered to these hosts only."]
+        body += [f"{host}  # {note}" if note else host for host, note in sorted(hosts.items())]
+        handle, staged = tempfile.mkstemp(prefix=".netrune-", dir=str(path.parent))
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write("\n".join(body) + "\n")
+            os.chmod(staged, 0o600)
+            os.replace(staged, path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(staged)
+
     def cmd_device_trust(self, args: List[str], opts: GlobalOptions) -> int:
         from netops_platform.core import AUTH, CONFIRM_REQUIRED, SUCCESS, UNREACHABLE, VALIDATION, fmt_time, now
         action = args[0].lower() if args else "status"
         rest = args[1:]
+        if action == "legacy":
+            return self.device_trust_legacy(rest, opts)
         target = ""
         fingerprints: List[str] = []
         index = 0
@@ -122,7 +347,7 @@ class DeviceCommandsMixin:
             self.emit(payload, opts, f"SSH trust: {label} | mode={mode} | keys={len(rows)}\n" + self.render_table(rows, ["host", "key_type", "fingerprint", "line"]))
             return SUCCESS
         if action not in {"scan", "enroll", "forget"}:
-            return self.usage_error("device", "trust-status", opts, f"Unknown SSH trust action: {action}", "netrune device trust status|scan|enroll|forget", VALIDATION)
+            return self.usage_error("device", "trust-status", opts, f"Unknown SSH trust action: {action}", "netrune device trust status|scan|enroll|forget|legacy", VALIDATION)
         if not target:
             return self.usage_error("device", f"trust-{action}", opts, "Missing SSH trust target.", f"netrune device trust {action} ZONE34", VALIDATION)
         try: label, host = self._trust_target(target)
@@ -478,6 +703,8 @@ class DeviceCommandsMixin:
             eprint(f"Refreshed the switches, but recording it failed: {exc}")
             return PARTIAL
         failed = [{**row, "error": row["error"][0]} for row in results if row["result"] != "ok"]
+        for row in failed:
+            row["error"] = self.explain_ssh_failure(str(row.get("ip") or ""), row["error"])
         self.emit({"ok": not failed, "refreshed": len(results) - len(failed), "failed": failed}, opts,
                   f"Refreshed hardware details on {len(results) - len(failed)} of {len(results)} switch(es) over SSH."
                   + (("\n" + self.render_table(failed, ["switch", "ip", "result", "error"])) if failed else ""))

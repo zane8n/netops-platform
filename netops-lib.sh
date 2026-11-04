@@ -1607,8 +1607,19 @@ ssh_failure_offer() {
     sed -nE 's/.*Their offer:[[:space:]]*//Ip' <<< "$text" | head -1 | tr -d '\r'
 }
 
+# Hosts that only speak SHA-1 key exchange (older IOS and AOS-S): one address
+# per line in the profile's ssh_legacy_hosts, written by
+# `netrune device trust legacy scan --confirm`. Legacy algorithms are offered
+# to those hosts only, never to the rest of the fleet.
+ssh_host_needs_legacy() {
+    local host="${1:-}" file="${NETOPS_SSH_LEGACY_HOSTS_FILE:-${CONFIG_DIR}/ssh_legacy_hosts}"
+    [[ -n "$host" && -r "$file" ]] || return 1
+    awk -v host="$host" '{ sub(/#.*/, ""); if ($1 == host) { found = 1; exit } } END { exit found ? 0 : 1 }' "$file"
+}
+
 _build_ssh_opts() {
     local -n destination="$1"
+    local target_host="${2:-}"
     local mode="${NETOPS_SSH_HOST_KEY_MODE:-${CONFIG[ssh_host_key_mode]:-accept-new}}"
     local known_hosts="${NETOPS_SSH_KNOWN_HOSTS_FILE:-${CONFIG_DIR}/known_hosts}"
     local strict="accept-new"
@@ -1640,7 +1651,7 @@ _build_ssh_opts() {
     destination=("-o" "StrictHostKeyChecking=$strict" "-o" "UserKnownHostsFile=$known_hosts" "-o" "LogLevel=ERROR")
     export NETOPS_SSH_LEGACY_ENABLED="false"
     unset NETOPS_SSH_KEX_ALGORITHMS NETOPS_SSH_HOST_KEY_ALGORITHMS NETOPS_SSH_CIPHERS NETOPS_SSH_MACS
-    if [[ "${CONFIG[legacy_ssh]}" == "true" ]]; then
+    if [[ "${CONFIG[legacy_ssh]}" == "true" ]] || ssh_host_needs_legacy "$target_host"; then
         local kex host_keys ciphers macs
         kex=$(_ssh_filter_supported_algorithms kex \
             diffie-hellman-group1-sha1 diffie-hellman-group14-sha1 diffie-hellman-group-exchange-sha1)
@@ -1695,7 +1706,7 @@ netops_ssh() {
     fi
 
     local -a ssh_opts=()
-    _build_ssh_opts ssh_opts || return $?
+    _build_ssh_opts ssh_opts "$ip" || return $?
     if [[ "${NETOPS_SSH_SHOW_ERRORS:-false}" == "true" ]]; then
         sshpass -e ssh -tt "${ssh_opts[@]}" -l "$ssh_user" "$ip" "$@"
     else
@@ -1723,11 +1734,11 @@ netops_ssh_prompted() {
     export CREDS_ssh_user="$ssh_user"
     export SSHPASS
     local -a ssh_opts=()
-    _build_ssh_opts ssh_opts || return $?
+    _build_ssh_opts ssh_opts "$ip" || return $?
     "$wrapper" "$ip" "$@"
 }
 
-export -f db_update_device db_get_device snmp_cache_get snmp_cache_put snmp_cache_version netops_snmp_get_many netops_snmp_get netops_snmp_walk _build_snmp3_opts netops_ssh netops_ssh_prompted _build_ssh_opts _ssh_user_value netops_platform_family ssh_failure_kind ssh_failure_offer
+export -f db_update_device db_get_device snmp_cache_get snmp_cache_put snmp_cache_version netops_snmp_get_many netops_snmp_get netops_snmp_walk _build_snmp3_opts netops_ssh netops_ssh_prompted _build_ssh_opts ssh_host_needs_legacy _ssh_user_value netops_platform_family ssh_failure_kind ssh_failure_offer
 
 resolve_targets() {
     local input="$1" scope="${2:-DEVICES}" allow_multiple="${3:-false}"

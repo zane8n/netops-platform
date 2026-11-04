@@ -2,7 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-11-03
-- Related: ADR 0005 (guarded lifecycle), ADR 0008 (shared evidence)
+- Related: ADR 0005 (guarded lifecycle), ADR 0007/0008 (identity, shared evidence)
+- Amended: 2026-11-04 (merged into the topology domain; lifecycle rules: offline, retire, moved, replaced; see the end)
 
 ## Context
 
@@ -63,3 +64,38 @@ they already have.
 - Pictures and PDFs are not parsed; they are transcribed into the text
   format.
 - A real shrink of more than half the topology needs the explicit override.
+
+## Amendment 2026-11-04: one topology domain, and a lifecycle
+
+Two decisions above changed after a week of use.
+
+**One domain.** The map and the discovered topology were two domains
+answering one question, so the map's verbs moved into `topology`
+(`topology show|check|update|import|init|edit|export|file`), and `netrune map
+...` stays as an alias. `topology show` is the merged picture: an overview,
+or one device port by port with what the map says, what the network shows,
+and the verdict. Its JSON keeps the raw neighbour rows under `rows` for older
+callers. The old text diagram is `topology tree`.
+
+**A lifecycle, using the rules the rest of Netrune already applies.** "Never
+deletes" became "never deletes a line, but takes what is gone off the map":
+
+- OFFLINE is shown in red, as in every other output, with how long it has
+  been down, counted from the last ONLINE sighting in the health state (a
+  run from off the site network cannot move it).
+- Past 30 days offline (the Excel staleness limit and the identity
+  attention TTL; `topology_retire_after_days` changes it) a device is
+  RETIRE, and `topology update` moves its block, commented out, to a
+  "Retired" section, commenting its links elsewhere in place. Deleting the
+  leading `# ` puts it back.
+- REPLACED/RENAMED come from the identity engine only: confirmed merges, a
+  serial changed in place, or a continuity candidate at or above its
+  confidence floor. A candidate is reported and waits for `health review`;
+  it is never applied by the map on its own authority.
+- MOVED is claimed only on unambiguous evidence (a contradicting LLDP/CDP
+  cable between the same two switches; a switch whose only other switch
+  neighbour is now another switch; an AP or phone seen on another port), and
+  the update comments the old line with where it went.
+
+Each finding carries the fix the update applies, so the check and the update
+cannot disagree.

@@ -9,7 +9,7 @@ locally administered range.
 - `data/` contains matching offline fixtures.
 - `drivers/` demonstrates a read-only declarative device driver.
 - `maps/` holds a network map in the text format and the same kind of map as a
-  CSV of links, for `netrune map import` (handbook section 21B).
+  CSV of links, for `netrune topology import` (handbook section 12A).
 
 Copy only the examples you intend to use into the active profile paths shown by
 `netrune profile paths`. Review every path, URL, field map, and capability before

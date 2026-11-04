@@ -116,9 +116,18 @@ class TopologyCommandsMixin:
                 "FROM relationships_current WHERE rel_type='stp_link' ORDER BY switch_name,switch_port LIMIT ?",(opts.limit,))
             self.emit({"ok":True,"rows":rows},opts,self.render_table(rows,["switch_name","switch_port","object_id","confidence","source","status"]))
             return SUCCESS
-        if verb=="show":
-            if rest and not is_all_keyword(rest[0]) and not opts.json: return self.run_subprocess(self.legacy_cmd("netrune-discovery","--topology",rest[0]),opts)
-            rows=self.state.rows("SELECT * FROM neighbors ORDER BY local_name,local_port LIMIT ?",(opts.limit,)); self.emit({"ok":True,"rows":rows},opts,self.render_table(rows,["local_ip","local_name","local_port","remote_name","remote_port","remote_ip"])); return SUCCESS
+        # The declared half of the topology (the operator's map) and the
+        # merged view of both live in map_cli; `netrune map ...` lands here too.
+        from netops_platform import map_cli
+        if verb in map_cli.HANDLERS or verb in map_cli.MAP_ALIAS:
+            if verb in {"show", "map"} and rest and is_all_keyword(rest[0]):
+                rest = rest[1:]
+            return map_cli.dispatch(self, verb, rest, opts)
+        if verb=="tree":
+            # The breadth-first text diagram `topology show <target>` used to open.
+            if not rest or is_all_keyword(rest[0]):
+                return self.usage_error("topology","tree",opts,"Name the switch to draw the tree from.","netrune topology tree CORE-SW01",VALIDATION)
+            return self.run_subprocess(self.legacy_cmd("netrune-discovery","--topology",rest[0]),opts)
         if verb=="changes": return self.topology_changes(opts)
         if verb=="timeline": return self.relationship_timeline(rest[0] if rest else "neighbor_link",opts,rel_type="neighbor_link")
         return self.unknown_action("topology", verb, opts)
@@ -535,7 +544,7 @@ class TopologyCommandsMixin:
             order = {str(row.get("ip") or row.get("hostname") or ""): index for index, row in enumerate(targets)}
             for identity, parsed, error in sorted(results, key=lambda item: order.get(item[0], 0)):
                 if error:
-                    failures.append({"device": identity, "error": error})
+                    failures.append({"device": identity, "error": self.explain_ssh_failure(identity, error) if re.search(r"(?i)transport|exit 255|ssh", error) else error})
                     continue
                 if parsed.get("parsed"):
                     reads[identity] = parsed

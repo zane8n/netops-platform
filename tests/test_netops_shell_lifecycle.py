@@ -585,6 +585,28 @@ vlan 240
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
         return result, neighbor_db.read_text(encoding="utf-8").splitlines()
 
+    def test_legacy_ssh_algorithms_go_only_to_the_hosts_that_need_them(self):
+        legacy = self.config_dir / "ssh_legacy_hosts"
+        legacy.write_text("# switches that only offer SHA-1 key exchange\n198.51.100.7   # SW-OLD\n", encoding="utf-8")
+        script = (
+            "set -u\n"
+            f'CONFIG_DIR="{self.config_dir}"; declare -A CONFIG=([legacy_ssh]=false)\n'
+            f"eval \"$(sed -n '/^_ssh_filter_supported_algorithms() {{/,/^}}$/p' {shlex.quote(str(ROOT / 'netops-lib.sh'))})\"\n"
+            f"eval \"$(sed -n '/^ssh_host_needs_legacy() {{/,/^}}$/p' {shlex.quote(str(ROOT / 'netops-lib.sh'))})\"\n"
+            f"eval \"$(sed -n '/^_build_ssh_opts() {{/,/^}}$/p' {shlex.quote(str(ROOT / 'netops-lib.sh'))})\"\n"
+            "for host in 198.51.100.7 198.51.100.8 ''; do opts=(); _build_ssh_opts opts \"$host\"; "
+            "printf '%s|%s|%s\\n' \"$host\" \"$NETOPS_SSH_LEGACY_ENABLED\" \"${opts[*]}\"; done\n"
+        )
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {line.split("|")[0]: line.split("|", 2)[1:] for line in result.stdout.splitlines()}
+        self.assertEqual(rows["198.51.100.7"][0], "true")
+        self.assertIn("KexAlgorithms=+", rows["198.51.100.7"][1])
+        self.assertEqual(rows["198.51.100.8"], ["false", rows["198.51.100.8"][1]])
+        self.assertNotIn("KexAlgorithms", rows["198.51.100.8"][1])
+        self.assertNotIn("KexAlgorithms", rows[""][1])
+
     def test_a_neighbor_scan_that_reached_nothing_keeps_the_previous_topology(self):
         result, links = self.run_neighbor_commit(previous_links=30, found_links=0)
         self.assertEqual(result.returncode, 3, result.stderr)
