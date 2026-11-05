@@ -45,6 +45,16 @@
 
 ### Fixed
 
+- `netrune commands run workflow-morning-check` hid its own question. The
+  parent process's `[STATUS] running netrune | Ns | Ctrl+C cancels` line was
+  redrawn over the shared terminal every half second, erasing `Go through
+  them now? [Y/n]` (and every health-review question after it) and gluing
+  the morning check's log lines onto itself. A netrune child now gets no
+  parent status line (it draws its own); for the shell helpers, the line is
+  parked at column 0 so their output replaces it, and it stops for good the
+  moment a process they started waits for the operator to type (read from
+  `/proc`: blocked reading the terminal, or `sudo`/`pinentry` prompting), so
+  the device picker, `Type CLEAR`, and password prompts stay visible.
 - A neighbour scan from off the site network no longer empties the topology.
   It found no links, committed the empty result, and every link was recorded
   as removed (754 on 2026-11-01). The scan now keeps the previous topology

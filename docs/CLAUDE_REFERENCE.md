@@ -326,7 +326,12 @@ containing "PASS" won't trigger this), regardless of which column it's in:
 
 - **Green:** `ONLINE`, `PASS`, `SUCCESS`, `OK`, `COMPLETE`
 - **Red:** `OFFLINE`, `FAIL`, `FAILED`, `FAILURE`, `ERROR`, `CRITICAL`, `BLOCKED`, `UNREACHABLE`
-- **Yellow:** `WARN`, `WARNING`, `ATTENTION`, `PARTIAL`, `UNSUPPORTED`, `DEGRADED`, `FLAPPING`, `CONFIRM_REQUIRED`
+- **Yellow:** `WARN`, `WARNING`, `ATTENTION`, `PARTIAL`, `UNSUPPORTED`, `DEGRADED`, `FLAPPING`, `CONFIRM_REQUIRED`, and the topology check's `MOVED`, `DIFFERENT`, `STALE`
+- **Red** also: `RETIRE`, `NOT SEEN`, `NO MATCH`; **magenta:** `REPLACED`, `RENAMED`; **cyan:** `NOT ON MAP`
+
+`App.paint(text, status="")` colours a word the same way outside a table
+(the topology check's headings, an `OFFLINE` inside a sentence); plain when
+colour is off.
 
 ### 4.3 Other rendering helpers
 
@@ -350,7 +355,43 @@ containing "PASS" won't trigger this), regardless of which column it's in:
   `scripts/generate_reference.py --check`'s drift detection, which reads
   registry data, not rendered output.
 
-### 4.4 Interactive device picker
+### 4.4 The status line over a child process
+
+`_progress_update(message, opts, *, park=False)` draws one transient line on
+stderr (`\r\033[2K[STATUS] …`, trimmed to the terminal width) when
+`_progress_enabled` (stderr a tty, no `NO_COLOR`, `NETRUNE_PROGRESS` not `0`,
+not `--json`). `run_subprocess(cmd, opts)` gives the child this terminal
+(stdin/stdout/stderr inherited, its own session) and, every 0.5 s while it
+runs, redraws `[STATUS] running <helper> | Ns | Ctrl+C cancels`. Because the
+parent cannot see what the child writes, three rules keep that line from
+damaging the child's output:
+
+- **No parent line for `TERMINAL_OWNERS`** (`netrune`, `netops`, `netop`,
+  `netrune-probe`, `netrune-connect`, `gateprober`): netrune itself draws its
+  own progress and asks its own questions. Before 2026-11-05 `netrune
+  commands run workflow-morning-check` (every `commands run` spawns
+  `netrune …`) erased the morning check's `N decision(s) are waiting for you.
+  Go through them now? [Y/n]` every 0.5 s and glued its log lines onto the
+  status line.
+- **Parked:** the redraw ends with `\r`, so a helper's output overwrites the
+  status text from column 0 instead of being appended to it (and then erased
+  by the next redraw).
+- **A question stops it:** before each redraw, when the child has the
+  terminal (`input_text is None` and stdin is a tty),
+  `_child_awaits_terminal(session)` scans `/proc/*/stat` for processes in the
+  child's session and returns true when one is blocked in `read`/`pread64`/
+  `readv` (`/proc/<pid>/syscall`; x86_64 0/17/19, aarch64 63/67/65) on an fd
+  that is a terminal (`/dev/pts/N`, `/dev/tty*`), or is a privilege prompter
+  whose syscall file is unreadable (`sudo`, `su`, `doas`, `pkexec`,
+  `ssh-askpass`, `pinentry*`); on another architecture, or without `/proc`,
+  it answers true. Then the parent writes `\033[K` once (erasing only status
+  remnants to the right of the question, which the blocked child cannot be
+  writing over) and draws nothing more for the rest of the run. Helpers this
+  matters for: the shell device picker (`Enter number to select:`), `netrune
+  discover --clear`'s `Type CLEAR`, first-run configuration, vault sudo/PAM
+  prompts. Tested in `tests/test_netops_terminal.py` through real ptys.
+
+### 4.5 Interactive device picker
 
 `App._select_row(rows, opts, *, label, prompt)` (`core.py`): a generic
 numbered arrow-key picker over an ambiguous match set (up to 20 rows, each

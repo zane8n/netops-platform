@@ -3875,7 +3875,11 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             columns = 80
         return max(20, columns - 1)
 
-    def _progress_update(self, message: str, opts: Optional[GlobalOptions] = None) -> None:
+    def _progress_update(self, message: str, opts: Optional[GlobalOptions] = None, *, park: bool = False) -> None:
+        """One transient status line on stderr. `park` leaves the cursor at
+        column 0 instead of after the text, for a status line drawn over a
+        child that writes to the same terminal: what the child prints then
+        replaces the status text instead of being glued onto its end."""
         if not self._progress_enabled(opts):
             return
         text = strip_ansi(str(message)).replace("\n", " ").strip()
@@ -3884,9 +3888,56 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         width = self._progress_width()
         if len(text) > width:
             text = text[: max(1, width - 1)] + "…"
-        sys.stderr.write("\r\033[2K" + text)
+        sys.stderr.write("\r\033[2K" + text + ("\r" if park else ""))
         sys.stderr.flush()
         App._progress_active = True
+
+    # Children that own the terminal: netrune itself draws its own progress
+    # and asks its own questions (the morning check's "Go through them now?",
+    # health review, the device picker), and the interactive helpers are
+    # interactive. A parent status line over them could only erase their
+    # prompts and glue itself onto their output.
+    TERMINAL_OWNERS = frozenset({"netrune", "netops", "netop", "netrune-probe", "netrune-connect", "gateprober"})
+    # read, pread64, readv by architecture: what a process waiting for the
+    # operator to type is blocked in (`input()`, bash `read -p`, a picker).
+    _TERMINAL_READ_SYSCALLS = {"x86_64": frozenset({"0", "17", "19"}), "aarch64": frozenset({"63", "65", "67"})}
+    _PROMPTERS = frozenset({"sudo", "su", "doas", "pkexec", "ssh-askpass"})
+
+    def _child_awaits_terminal(self, session: int) -> bool:
+        """Whether a process in the child's session is waiting for the
+        operator to type: blocked reading the terminal, or a privilege
+        prompter (sudo, pinentry) whose state is not readable. Where /proc
+        cannot tell, assume it might be, so a prompt is never painted over."""
+        reads = self._TERMINAL_READ_SYSCALLS.get(os.uname().machine)
+        if reads is None:
+            return True
+        try:
+            entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+        except OSError:
+            return True
+        for entry in entries:
+            try:
+                with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                    stat = handle.read()
+                comm = stat[stat.index("(") + 1:stat.rindex(")")]
+                if int(stat[stat.rindex(")") + 2:].split()[3]) != session:  # state ppid pgrp session
+                    continue
+            except (OSError, ValueError, IndexError):
+                continue
+            try:
+                with open(f"/proc/{entry}/syscall", encoding="utf-8") as handle:
+                    call = handle.read().split()
+            except PermissionError:
+                if comm in self._PROMPTERS or comm.startswith("pinentry"):
+                    return True
+                continue
+            except OSError:
+                continue
+            if len(call) > 1 and call[0] in reads:
+                with contextlib.suppress(OSError, ValueError):
+                    if re.fullmatch(r"/dev/(?:pts/\d+|tty\w*)", os.readlink(f"/proc/{entry}/fd/{int(call[1], 16)}")):
+                        return True
+        return False
 
     def _progress_clear(self, opts: Optional[GlobalOptions] = None) -> None:
         if not App._progress_active:
@@ -3987,8 +4038,10 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
     def run_subprocess(self, cmd: List[str], opts: GlobalOptions, input_text: Optional[str]=None) -> int:
         if opts.dry_run: self.emit({"dry_run":True,"command":shlex.join(cmd)}, opts, shlex.join(cmd)); return SUCCESS
         proc = None; started = time.monotonic(); progress = self._progress_enabled(opts)
-        if Path(cmd[0]).name in {"netrune-probe", "netrune-connect", "gateprober"}:
+        if Path(cmd[0]).name in self.TERMINAL_OWNERS:
             progress = False
+        # The child gets this terminal; a question it asks must stay visible.
+        shares_terminal = input_text is None and sys.stdin.isatty()
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if input_text is not None else None, text=True, start_new_session=True, env=self.child_env(opts))
             if input_text is not None and proc.stdin is not None:
@@ -4003,8 +4056,17 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
                     elapsed = time.monotonic() - started
                     if opts.timeout and elapsed >= opts.timeout:
                         raise
+                    if progress and shares_terminal and self._child_awaits_terminal(proc.pid):
+                        # The child is asking something. Erase only what is left
+                        # of the status line to the right of its question, then
+                        # leave the terminal to it for the rest of the run.
+                        progress = False
+                        if App._progress_active:
+                            App._progress_active = False
+                            sys.stderr.write("\033[K")
+                            sys.stderr.flush()
                     if progress:
-                        self._progress_update(f"running {Path(cmd[0]).name} | {int(elapsed)}s | Ctrl+C cancels", opts)
+                        self._progress_update(f"running {Path(cmd[0]).name} | {int(elapsed)}s | Ctrl+C cancels", opts, park=True)
         except subprocess.TimeoutExpired:
             self._terminate_process_group(proc, signal.SIGTERM, 2)
             eprint(f"[ERROR] timed out: {shlex.join(cmd)}"); return TIMEOUT
