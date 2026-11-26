@@ -334,11 +334,34 @@ if {[info exists env(NETOPS_CMD_MARKERS)] && $env(NETOPS_CMD_MARKERS) eq "1"} {
 }
 set command_number 0
 set nonblank_commands 0
+# `__NETRUNE_PAUSE__ <seconds>` is not sent: the session waits that long,
+# still answering the switch, then carries on. It is how a port bounce keeps
+# its "up" commands in the same login as its "down" ones, so a second login
+# that fails can never leave a port shut.
+set pause_pattern {^__NETRUNE_PAUSE__ ([0-9]{1,2})$}
 foreach cmd $commands {
-    if {[string trim $cmd] ne ""} { incr nonblank_commands }
+    if {[string trim $cmd] ne "" && ![regexp $pause_pattern [string trim $cmd]]} { incr nonblank_commands }
 }
 foreach cmd $commands {
     if {[string trim $cmd] eq ""} { continue }
+    if {[regexp $pause_pattern [string trim $cmd] -> pause_seconds]} {
+        raw_log "pause" "<waiting ${pause_seconds}s>"
+        set saved_timeout $timeout
+        set timeout $pause_seconds
+        expect {
+            -re {\x1b\[6n} { answer_cursor_report; exp_continue -continue_timer }
+            -re {[^\x00]+} { raw_log "pause" $expect_out(0,string); exp_continue -continue_timer }
+            timeout {}
+            eof {
+                emit_ssh_diagnostic [current_buffer]
+                set code [child_exit_code 1]
+                puts stderr "ERROR: SSH session ended during a ${pause_seconds}s pause (exit $code)"
+                exit [expr {$code == 0 ? 1 : $code}]
+            }
+        }
+        set timeout $saved_timeout
+        continue
+    }
     incr command_number
     set captured ""
     raw_log "cmd$command_number" "<sending: $cmd>"

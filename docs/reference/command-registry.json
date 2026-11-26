@@ -200,6 +200,39 @@
       "writes_local": false
     },
     {
+      "arg_schema": [
+        {
+          "label": "Ap",
+          "name": "ap",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "ap"
+      ],
+      "cancellable": true,
+      "command": "netrune ap refresh '<ap>'",
+      "description": "Restart a Cisco AP by cutting its port's power for 10 s (Cisco: shutdown; Aruba AOS-S: PoE off and on; nothing saved) under a continuous ping. Returns once it answers again; the steady watch and the controller rejoin check (up to 10 min) finish in the background. Preview here; confirmed runs stay in the CLI.",
+      "domain": "ap",
+      "examples": [],
+      "id": "ap-refresh",
+      "label": "Refresh a Cisco AP",
+      "output_type": "log",
+      "preview_supported": true,
+      "read_only": false,
+      "risk_level": "config",
+      "run_supported": false,
+      "safety_class": "config-write",
+      "state_effects": [
+        "local-state",
+        "sqlite",
+        "device-config"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
       "arg_schema": [],
       "args": [],
       "cancellable": true,
@@ -3144,6 +3177,115 @@
       "writes_local": true
     },
     {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune excel infra status",
+      "description": "List the register workbooks Netrune keeps its own copy of (switch register, AP register, deployment list), when each was learned and updated, where the latest copy is, and how many APs have a first-discovered date.",
+      "domain": "excel",
+      "examples": [],
+      "id": "excel-infra",
+      "label": "Register workbooks Netrune keeps",
+      "output_type": "table",
+      "preview_supported": true,
+      "read_only": true,
+      "risk_level": "safe",
+      "run_supported": true,
+      "safety_class": "read-only",
+      "state_effects": [],
+      "timeout_seconds": 0,
+      "writes_local": false
+    },
+    {
+      "arg_schema": [
+        {
+          "label": "Name",
+          "name": "name",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "name"
+      ],
+      "cancellable": true,
+      "command": "netrune excel infra forget '<name>' --confirm",
+      "description": "Stop keeping a register workbook; its last copy moves to the history folder.",
+      "domain": "excel",
+      "examples": [],
+      "id": "excel-infra-forget",
+      "label": "Forget a register workbook",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": false,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "config-write",
+      "state_effects": [
+        "register workbook copy",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [
+        {
+          "label": "Workbook",
+          "name": "workbook",
+          "required": true,
+          "type": "text"
+        }
+      ],
+      "args": [
+        "workbook"
+      ],
+      "cancellable": true,
+      "command": "netrune excel infra learn '<workbook>'",
+      "description": "Copy a workbook's register sheets (its leading switch register, AP register, or deployment list, read from the headers) into Netrune's profile once; from then on Netrune keeps that copy current. --confirm to replace one already learned.",
+      "domain": "excel",
+      "examples": [],
+      "id": "excel-infra-learn",
+      "label": "Learn a register workbook",
+      "output_type": "text",
+      "preview_supported": true,
+      "read_only": false,
+      "risk_level": "safe",
+      "run_supported": false,
+      "safety_class": "config-write",
+      "state_effects": [
+        "register workbook copy",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune excel infra update",
+      "description": "Bring Netrune's copies of the register workbooks up to date from the inventory (switch rows and free addresses, AP rows matched and cleaned up, new APs, deployments marked D with the day first discovered) and write a dated copy and a latest copy next to the configuration backups. Preview with --dry-run.",
+      "domain": "excel",
+      "examples": [],
+      "id": "excel-infra-update",
+      "label": "Update register workbooks",
+      "output_type": "table",
+      "preview_supported": true,
+      "read_only": false,
+      "risk_level": "warning",
+      "run_supported": false,
+      "safety_class": "config-write",
+      "state_effects": [
+        "register workbook copies",
+        "backup folder",
+        "ap_first_seen",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
       "arg_schema": [
         {
           "label": "Workbook",
@@ -3231,6 +3373,32 @@
       "safety_class": "local-write",
       "state_effects": [
         "workbook file",
+        "audit_events"
+      ],
+      "timeout_seconds": 0,
+      "writes_local": true
+    },
+    {
+      "arg_schema": [],
+      "args": [],
+      "cancellable": true,
+      "command": "netrune excel update",
+      "description": "Update every workbook Netrune keeps or wrote at once: the register copies (excel infra update) and every status workbook excel report wrote. Preview with --dry-run.",
+      "domain": "excel",
+      "examples": [],
+      "id": "excel-update",
+      "label": "Update all Excel workbooks",
+      "output_type": "table",
+      "preview_supported": true,
+      "read_only": false,
+      "risk_level": "warning",
+      "run_supported": false,
+      "safety_class": "config-write",
+      "state_effects": [
+        "register workbook copies",
+        "status workbooks",
+        "backup folder",
+        "ap_first_seen",
         "audit_events"
       ],
       "timeout_seconds": 0,

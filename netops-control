@@ -362,8 +362,8 @@ generate_command_stream() {
     helper="${NETOPS_DEVICE_DRIVER_HELPER:-$(netops_python_helper_path netops_devices netops_devices.py)}"
     [[ -r "$helper" ]] || { error "Device driver helper is unavailable: $helper"; return 5; }
     local extra_args=()
-    if [[ "$mode" == "config" ]]; then
-        # Only "config" actually enforces the certified-firmware gate inside
+    if [[ "$mode" == "config" || "$mode" == "port-cycle" ]]; then
+        # Only "config" (and the typed "port-cycle") actually enforces the certified-firmware gate inside
         # command_plan(), so only it needs these -- model/hostname round out
         # the evidence text (device_certified_firmware/_min match against
         # platform+model+hostname, and $plat alone is often just a generic
@@ -1095,6 +1095,25 @@ perform_task() {
         sanitize_output "$raw_output"
         return 0
     fi
+    if [[ "$mode" == "port-cycle" ]]; then
+        # Always prompt-aware, whatever the vendor: the wrapper waits for each
+        # prompt and turns the stream's pause line into a real wait, so the
+        # port comes back up in the same login that took it down.
+        raw_output=$(generate_command_stream "$plat" "port-cycle" "$model" "$hostname" "${cmds[@]}" | netops_ssh_prompted "$ip" 2>&1 | tr -d '\r')
+        transport_rc=$?
+        if ((transport_rc != 0)); then
+            error "[$ip] SSH transport failed during the port cycle (exit $transport_rc)."
+            [[ -n "$raw_output" ]] && sanitize_output "$raw_output" >&2
+            return 1
+        fi
+        sanitize_output "$raw_output"
+        if grep -qE "(Invalid input|Incomplete command|Unknown command|% Bad parameter|Error:)" <<< "$raw_output"; then
+            error "[$ip] The switch rejected a port-cycle command."
+            return 1
+        fi
+        success "[$ip] Port cycle completed."
+        return 0
+    fi
     if [[ "$mode" == "show" ]]; then
         raw_output=$(generate_command_stream "$plat" "$mode" "$model" "$hostname" "${cmds[@]}" | netops_ssh_prompted "$ip" 2>&1 | tr -d '\r')
         transport_rc=$?
@@ -1426,7 +1445,7 @@ MODE="$1"
 shift
 
 case "$MODE" in
-    shell|backup|backup-history|diff|inventory|propagated|locate-vlan|show|show-batch|core-lookup|mac-lookup|config|vlan|snmp-index|snmp-counters|snmp-health) ;;
+    shell|backup|backup-history|diff|inventory|propagated|locate-vlan|show|show-batch|core-lookup|mac-lookup|config|vlan|port-cycle|snmp-index|snmp-counters|snmp-health) ;;
     *)
         error "Unknown control command: $MODE"
         echo "Run 'netrune-control --help' for available commands." >&2
@@ -1524,6 +1543,14 @@ if [[ $# -ge 1 ]] && ([[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]); then
             echo "Usage: netrune-control config <target> <commands...>"
             echo "Public preview: netrune device config <target> <commands...> --dry-run"
             echo "Public confirmed execution requires the netrune core policy boundary."
+            ;;
+        port-cycle)
+            echo -e "${CYAN}${BOLD}Port Cycle Command${NC}"
+            echo "Internal port-bounce adapter for netrune ap refresh; direct execution is denied."
+            echo "Usage: netrune-control port-cycle <target> <interface> <seconds> <poe-line|none> [--restore-only]"
+            echo "Public usage: netrune ap refresh <ap> --dry-run|--confirm"
+            echo "One login: Cisco shuts the port, Aruba AOS-S turns only its PoE off; waits <seconds>; then brings it back."
+            echo "Nothing is saved. --restore-only sends just the commands that bring the port back."
             ;;
         vlan)
             echo -e "${CYAN}${BOLD}VLAN Command${NC}"
@@ -1701,6 +1728,14 @@ elif [[ "$MODE" == "snmp-counters" ]]; then
     CMD_ARGS+=("${RAW_INPUT[0]}")
 elif [[ "$MODE" == "snmp-health" ]]; then
     ((${#RAW_INPUT[@]} == 0)) || { error "snmp-health takes only a target."; exit 2; }
+elif [[ "$MODE" == "port-cycle" ]]; then
+    ((${#RAW_INPUT[@]} == 3 || ${#RAW_INPUT[@]} == 4)) || { error "port-cycle requires <interface> <seconds> <poe-line|none> [--restore-only]."; exit 2; }
+    control_valid_interface "${RAW_INPUT[0]}" || { error "Invalid interface: ${RAW_INPUT[0]}"; exit 2; }
+    [[ "${RAW_INPUT[1]}" =~ ^[0-9]{1,2}$ ]] && ((10#${RAW_INPUT[1]} >= 1 && 10#${RAW_INPUT[1]} <= 60)) || { error "A port is held down for 1 to 60 seconds."; exit 2; }
+    [[ "${RAW_INPUT[2]}" =~ ^(none|power-over-ethernet( (critical|high|low))?)$ ]] || { error "PoE restore line must be none or power-over-ethernet [critical|high|low]."; exit 2; }
+    [[ ${#RAW_INPUT[@]} -eq 3 || "${RAW_INPUT[3]}" == "--restore-only" ]] || { error "Unknown port-cycle option: ${RAW_INPUT[3]}"; exit 2; }
+    ((${#TARGETS[@]} == 1)) || { error "port-cycle runs on exactly one switch."; exit 2; }
+    CMD_ARGS+=("${RAW_INPUT[@]}")
 elif [[ "$MODE" == "show-batch" ]]; then
     ((${#RAW_INPUT[@]} >= 1)) || { error "show-batch requires at least one quoted command after the target."; exit 2; }
     ((${#RAW_INPUT[@]} <= 24)) || { error "show-batch accepts at most 24 commands."; exit 2; }
@@ -1762,8 +1797,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
     exit 0
 fi
 
-if [[ "$MODE" == "config" && "${NETOPS_CORE_WRITE_REQUEST:-}" != "audited-confirmation" ]]; then
-    error "Direct configuration execution is blocked. Use 'netrune device config ... --confirm' or 'netrune vlan set ... --confirm' so preview, confirmation, and audit policy are applied."
+if [[ ( "$MODE" == "config" || "$MODE" == "port-cycle" ) && "${NETOPS_CORE_WRITE_REQUEST:-}" != "audited-confirmation" ]]; then
+    error "Direct configuration execution is blocked. Use 'netrune device config ... --confirm', 'netrune vlan set ... --confirm', or 'netrune ap refresh ... --confirm' so preview, confirmation, and audit policy are applied."
     exit 7
 fi
 

@@ -363,6 +363,38 @@ netops_snmp_get_many() {
     return 1
 }
 
+# Several instance OIDs in one GET, printed numerically ("-On"), so the output
+# reads exactly like an `snmpbulkwalk -On` of the same rows and the same
+# parser decodes both. A custom community (a controller's own) is tried
+# first, then the usual credential order.
+netops_snmp_get_numeric() {
+    local ip="$1" custom_comm="$2"; shift 2
+    (($# > 0)) || return 2
+    local timeout_val="${CONFIG[snmp_timeout]:-5}" res cached_comm comm
+    [[ "$timeout_val" =~ ^[0-9]+$ ]] || timeout_val=5
+    if [[ -n "$custom_comm" ]]; then
+        res=$(timeout "$timeout_val" snmpget -v2c -c "$custom_comm" -On "$ip" "$@" 2>/dev/null)
+        if [[ "$res" == .* ]]; then printf '%s\n' "$res"; return 0; fi
+    fi
+    if [[ "${CREDS[snmp_version]}" == "v3" && -n "${CREDS[snmpv3_user]}" && "$(snmp_cache_version "$ip")" != "v2c" ]]; then
+        local -a v3_opts=()
+        _build_snmp3_opts v3_opts
+        res=$(timeout "$timeout_val" snmpget "${v3_opts[@]}" -On "$ip" "$@" 2>/dev/null)
+        if [[ "$res" == .* ]]; then printf '%s\n' "$res"; return 0; fi
+    fi
+    cached_comm=$(snmp_cache_get "$ip")
+    if [[ -n "$cached_comm" && "$cached_comm" != "$custom_comm" ]]; then
+        res=$(timeout "$timeout_val" snmpget -v2c -c "$cached_comm" -On "$ip" "$@" 2>/dev/null)
+        if [[ "$res" == .* ]]; then printf '%s\n' "$res"; return 0; fi
+    fi
+    for comm in ${CREDS[communities]}; do
+        [[ "$comm" == "$cached_comm" || "$comm" == "$custom_comm" ]] && continue
+        res=$(timeout "$timeout_val" snmpget -v2c -c "$comm" -On "$ip" "$@" 2>/dev/null)
+        if [[ "$res" == .* ]]; then snmp_cache_put "$ip" "$comm" "v2c"; printf '%s\n' "$res"; return 0; fi
+    done
+    return 1
+}
+
 netops_snmp_walk() {
     local ip="$1" oid="$2" extra_flags="$3" custom_comm="$4"
     local timeout_val="15"

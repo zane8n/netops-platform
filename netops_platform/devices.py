@@ -25,6 +25,14 @@ class UnsupportedDeviceAction(ValueError):
     """Raised when a family cannot safely provide a semantic operation."""
 
 
+# A port bounce (`port_cycle`): the interface it may name, the PoE lines it
+# may restore, and the line the prompt-aware SSH wrapper treats as a wait
+# instead of sending it (netops_aruba_ssh.exp).
+PORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]{0,63}")
+POE_RESTORE_LINE = re.compile(r"power-over-ethernet(?: (?:critical|high|low))?")
+PAUSE_COMMAND = "__NETRUNE_PAUSE__"
+
+
 def _evidence(*values: Any) -> str:
     return " ".join(str(value or "") for value in values).upper()
 
@@ -195,6 +203,8 @@ class DeviceDriver:
             commands.extend(requested)
             commands.extend(self._render("config_exit", values))
             commands.extend(self._render("save", values))
+        elif operation == "port_cycle":
+            commands.extend(self.port_cycle_commands(**values))
         else:
             if operation == "mac_lookup":
                 values = dict(values)
@@ -205,6 +215,42 @@ class DeviceDriver:
             commands.extend(self._render(operation, values))
         commands.extend(self.logout_commands)
         return commands
+
+    def port_cycle_commands(self, **values: Any) -> List[str]:
+        """Take one port's AP down for `seconds`, then bring it back, in one login.
+
+        Cisco IOS shuts the port (which also removes PoE); AOS-S cycles only
+        the port's PoE. Never saved: the port ends exactly as it started, so
+        there is nothing new to save, and `write memory` would also commit any
+        unrelated change someone left unsaved on the switch. `poe` is the
+        port's own PoE line to restore (`power-over-ethernet critical`) on a
+        driver that cycles PoE, and `none` on one that does not.
+        `restore_only` sends just the "up" half, to recover a port a failed
+        bounce may have left down. Gated exactly like `config`.
+        """
+        support = self.capability("port_cycle")
+        certified = support == "supported" or bool(values.get("firmware_certified"))
+        if (self.source != "built-in" or support not in {"supported", "firmware-gated"}
+                or not certified or not values.get("writes_enabled")):
+            raise UnsupportedDeviceAction(f"port cycling is not enabled for the {self.family} driver")
+        interface = str(values.get("interface") or "").strip()
+        if not PORT_NAME.fullmatch(interface):
+            raise ValueError(f"interface name is invalid: {interface!r}")
+        seconds = int(values.get("seconds") or 0)
+        if not 1 <= seconds <= 60:
+            raise ValueError("a port is held down for 1 to 60 seconds")
+        poe = str(values.get("poe") or "none").strip()
+        if poe != "none" and not POE_RESTORE_LINE.fullmatch(poe):
+            raise ValueError(f"PoE restore line is not one Netrune writes: {poe!r}")
+        if poe != "none" and "poe_down" not in self.command_templates:
+            raise ValueError(f"the {self.family} driver cycles PoE with the port itself; pass poe=none")
+        if poe == "none" and "poe_down" in self.command_templates:
+            raise ValueError(f"the {self.family} driver restarts an AP by cycling its PoE; name the port's PoE line to restore")
+        fields = {"interface": interface}
+        down = self._render("port_down", fields) + (self._render("poe_down", fields) if poe != "none" else [])
+        up = self._render("port_select", fields) + ([poe] if poe != "none" else []) + self._render("port_up", fields)
+        body = up if values.get("restore_only") else down + [f"{PAUSE_COMMAND} {seconds}"] + up
+        return self._render("config_enter", fields) + body + self._render("config_exit", fields)
 
     def report(self) -> Dict[str, Any]:
         return {
@@ -249,7 +295,8 @@ class DeviceDriverRegistry:
     def load_python_plugins(self, plugins: Iterable[Any]) -> List[Dict[str, Any]]:
         """Register enabled trusted drivers after enforcing external read-only policy."""
         reports: List[Dict[str, Any]] = []
-        forbidden = {"config", "config_enter", "config_exit", "save", "vlan_write", "reload", "erase"}
+        forbidden = {"config", "config_enter", "config_exit", "save", "vlan_write", "reload", "erase",
+                     "port_cycle", "port_select", "port_down", "poe_down", "port_up"}
         for loaded in plugins:
             descriptor = loaded.descriptor
             if descriptor.load_status != "loaded" or loaded.implementation is None:
@@ -337,7 +384,8 @@ class DeviceDriverRegistry:
         reports: List[Dict[str, Any]] = []
         if not Path(directory).is_dir():
             return reports
-        forbidden = {"config", "config_enter", "config_exit", "save", "vlan_write", "reload", "erase"}
+        forbidden = {"config", "config_enter", "config_exit", "save", "vlan_write", "reload", "erase",
+                     "port_cycle", "port_select", "port_down", "poe_down", "port_up"}
         for path in sorted(Path(directory).glob("*.toml")):
             try:
                 with path.open("rb") as stream:
@@ -625,11 +673,16 @@ REGISTRY.register(_driver(
         "interface_health": ("show interfaces {interface}",),
         "cable_status": ("show cable-diagnostics tdr interface {interface}",),
         "cable_start": ("test cable-diagnostics tdr interface {interface}",),
+        # A port bounce (port_cycle): shutdown also removes PoE on a Catalyst
+        # port, so the AP restarts without touching any power inline line.
+        "port_select": ("interface {interface}",),
+        "port_down": ("interface {interface}", "shutdown"),
+        "port_up": ("no shutdown",),
         "config_enter": ("configure terminal",),
         "config_exit": ("end",),
         "save": ("write memory",),
     },
-    capabilities={**COMMON_READ_CAPABILITIES, "cdp": "supported", "cable_status": "supported", "cable_test": "supported", "configuration": "supported", "vlan_write": "firmware-gated"},
+    capabilities={**COMMON_READ_CAPABILITIES, "cdp": "supported", "cable_status": "supported", "cable_test": "supported", "configuration": "supported", "vlan_write": "firmware-gated", "port_cycle": "supported"},
     firmware_profiles=("ios-15.x", "ios-xe-17.x"),
     notes=("Writes require an explicitly enabled profile and an accepted model/firmware fixture.",),
 ))
@@ -706,11 +759,18 @@ REGISTRY.register(_driver(
         "interface_health": ("show interfaces {interface}", "show interfaces brief {interface}"),
         "cable_status": ("show cable-diagnostics {interface}",),
         "cable_start": ("test cable-diagnostics {interface}",),
+        # A port bounce (port_cycle) on AOS-S is a power cycle, the operator's
+        # own procedure: `no power-over-ethernet`, wait, then the port's own
+        # PoE line back. The link itself is never disabled.
+        "port_select": ("interface {interface}",),
+        "port_down": ("interface {interface}",),
+        "poe_down": ("no power-over-ethernet",),
+        "port_up": (),
         "config_enter": ("configure",),
         "config_exit": ("end",),
         "save": ("write memory",),
     },
-    capabilities={**COMMON_READ_CAPABILITIES, "vrf": "model-dependent", "cdp": "supported", "cable_status": "supported", "cable_test": "supported", "configuration": "supported", "vlan_write": "unsupported"},
+    capabilities={**COMMON_READ_CAPABILITIES, "vrf": "model-dependent", "cdp": "supported", "cable_status": "supported", "cable_test": "supported", "configuration": "supported", "vlan_write": "unsupported", "port_cycle": "supported"},
     firmware_profiles=("aos-s-16.x",),
     notes=("Read commands cover ProCurve/Aruba AOS-S generations; VLAN writes remain blocked pending model-specific fixtures.",),
 ))
@@ -902,6 +962,13 @@ def _stream_values(action: str, arguments: Sequence[str]) -> Tuple[str, Dict[str
         return action_key, {"commands": list(arguments)}
     if action_key == "config":
         return action_key, {"commands": list(arguments)}
+    if action_key == "port_cycle":
+        # <interface> <seconds> <poe line|none> [--restore-only]
+        values: Dict[str, Any] = {"interface": arguments[0] if arguments else "",
+                                  "seconds": arguments[1] if len(arguments) > 1 else 0,
+                                  "poe": arguments[2] if len(arguments) > 2 else "none",
+                                  "restore_only": "--restore-only" in arguments[3:]}
+        return action_key, values
     if action_key in {"cable_status", "cable_start", "interface_health"}:
         return action_key, {"interface": arguments[0] if arguments else ""}
     return action_key, {}
@@ -953,7 +1020,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     try:
         operation, values = _stream_values(args.action, args.arguments)
-        if operation == "config":
+        if operation in {"config", "port_cycle"}:
             if args.skip_verification:
                 certified = True
             else:
@@ -989,7 +1056,7 @@ if __name__ == "__main__":
 # What kind of box a neighbour record describes. Shared by the AP scans, the
 # coherence checks, and the reports, so all of them draw the line in one place.
 
-_SWITCH_MODEL = re.compile(r"\b(?:C9[2-5]\d{2}[A-Z]*|WS-C\d|C1000|C9500|IE-\d{4}|2930[FM]|2540|3810M|5412|6300|ICX\d)", re.IGNORECASE)
+_SWITCH_MODEL = re.compile(r"\b(?:C9[2-5]\d{2}[A-Z]*|WS-C\d|DS-C9\d{3}|C1000|C9500|IE-\d{4}|2930[FM]|2540|3810M|5412|6300|ICX\d)", re.IGNORECASE)
 _AP_MODEL = re.compile(
     r"\b(CW9\d{3}[A-Z]*(?:-[A-Z]+)?|C9\d{3}[A-Z]*(?:-[A-Z]+)?|AIR-[A-Z0-9-]+|UAP-[A-Za-z0-9-]+|U6-[A-Za-z]+|"
     r"Rocket\s+Prism\s+\w+)\b|\bRuckus\s+([RTH]\d{3}[A-Z]?)\b", re.IGNORECASE)

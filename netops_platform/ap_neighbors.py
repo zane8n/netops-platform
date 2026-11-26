@@ -208,11 +208,13 @@ def verify_on_ports(app: Any, target: str, family: str, ports: Sequence[str], ti
 
 
 def read_switch(app: Any, device: Mapping[str, Any], timeout: int, switches: Optional[Mapping[str, str]] = None,
-                ap_addresses: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+                ap_addresses: Optional[Mapping[str, str]] = None, extra_commands: Sequence[str] = ()) -> Dict[str, Any]:
     """One switch's neighbour records, or the error that stopped the read.
 
     Each record that classifies as an AP is then checked against the MAC
     table of the port it was read on (`port_macs` on the record).
+    `extra_commands` ride along in the first login; their output is under
+    `extra`, by command.
     """
     target = str(device.get("ip") or "")
     driver = app.driver_for(platform=device.get("platform"), model=device.get("model"), hostname=device.get("hostname"))
@@ -225,7 +227,9 @@ def read_switch(app: Any, device: Mapping[str, Any], timeout: int, switches: Opt
     # The whole MAC table rides along in the first login, so most AP ports
     # are checked without another one.
     table_command = FULL_TABLE_COMMANDS.get(driver.family, "")
-    outputs = dict(app.capture_batch(target, commands + ([table_command] if table_command else []), timeout))
+    extra = [command for command in extra_commands if command not in commands and command != table_command]
+    outputs = dict(app.capture_batch(target, commands + ([table_command] if table_command else []) + extra, timeout))
+    result["extra"] = {command: outputs.get(command, "") for command in extra_commands}
     table = table_port_macs(outputs.get(table_command, ""), driver.family) if table_command else None
     records: List[Dict[str, Any]] = []
     for command in commands:
@@ -405,6 +409,21 @@ def record(app: Any, plan: Mapping[str, Any], observed_at: int) -> int:
     return written
 
 
+def known_switch_keys(switch_rows: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """Every address, name, alias, and MAC of the inventory's switches, mapped
+    to the switch's label: what `classify` uses to tell a switch neighbour
+    from an AP. Shared with `ap refresh`."""
+    keys: Dict[str, str] = {}
+    for row in switch_rows:
+        label = _host_label(row.get("hostname") or row.get("name") or row.get("ip") or "")
+        for key in [row.get("ip"), *(row.get("addresses") or []), _host_label(row.get("hostname") or "").lower(),
+                    *(_host_label(alias).lower() for alias in row.get("aliases") or []), normalize_mac(row.get("mac")),
+                    *(normalize_mac(mac) for mac in row.get("macs") or [])]:
+            if key:
+                keys[str(key)] = label
+    return keys
+
+
 def run(app: Any, args: List[str], opts: Any) -> int:
     from netops_platform.core import GlobalOptions, PARTIAL, SUCCESS, VALIDATION, now
     switches_rows = [row for row in app.inventory_rows("", GlobalOptions(limit=1_000_000)) if row.get("kind") == "device"]
@@ -436,14 +455,7 @@ def run(app: Any, args: List[str], opts: Any) -> int:
                  f"Would read CDP/LLDP neighbours from {len(rows)} switch(es) over SSH and record the APs on them.\n"
                  + app.render_table(rows[:opts.limit], ["switch", "ip", "commands"]))
         return SUCCESS
-    switch_keys: Dict[str, str] = {}
-    for row in switches_rows:
-        label = _host_label(row.get("hostname") or row.get("name") or row.get("ip") or "")
-        for key in [row.get("ip"), *(row.get("addresses") or []), _host_label(row.get("hostname") or "").lower(),
-                    *(_host_label(alias).lower() for alias in row.get("aliases") or []), normalize_mac(row.get("mac")),
-                    *(normalize_mac(mac) for mac in row.get("macs") or [])]:
-            if key:
-                switch_keys[str(key)] = label
+    switch_keys = known_switch_keys(switches_rows)
     # Where to ping an AP from here when its port's MAC table is empty (LLDP
     # often does not advertise the AP's address).
     ap_addresses: Dict[str, str] = {}

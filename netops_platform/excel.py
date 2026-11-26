@@ -22,7 +22,7 @@ import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from netops_platform.identity import _host_label, normalize_mac
 from netops_platform.inventory_ingest import _meaningful_model
@@ -72,7 +72,7 @@ OWN_REMARK = re.compile(
     r"^(?:free to use(?: \((?:was .+ until \d{4}-\d{2}-\d{2}|old entry)\))?"
     r"|in use \((?:answers ping|answers on port \d+|switch .+|AP .+|device .+)\)"
     r"|used by .+ until \d{4}-\d{2}-\d{2}|no reply, was .+ until \d{4}-\d{2}-\d{2}"
-    r"|allocated, offline|offline|last seen \d{4}-\d{2}-\d{2})$",
+    r"|allocated, offline|offline|last seen \d{4}-\d{2}-\d{2}|not seen on the network)$",
     re.IGNORECASE,
 )
 FREE_OLD_ENTRY = "Free to use (old entry)"
@@ -582,18 +582,22 @@ def _join_labels(fields: Sequence[str]) -> str:
     return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
 
 
-def change_remark(changes: Sequence["CellChange"]) -> str:
-    """What one row's writes amount to, as the tech would note it."""
+def change_remark(changes: Sequence["CellChange"], *, renames_only: bool = False) -> str:
+    """What one row's writes amount to, as the tech would note it. With
+    `renames_only`, just a rename (the old name would otherwise be lost; the
+    other writes are shaded and listed elsewhere)."""
     phrases = []
     renamed = [change for change in changes if change.field == "hostname" and change.kind == "update"]
     if renamed:
         phrases.append(f"Renamed from {_display(renamed[0].old)}")
-    updated = [change.field for change in changes if change.kind == "update" and change.field != "hostname"]
-    if updated:
+    updated = [change.field for change in changes if change.kind == "update" and change.field not in {"hostname", REMARKS}]
+    if updated and not renames_only:
         phrases.append("Updated " + _join_labels(updated))
-    filled = [change.field for change in changes if change.kind == "fill"]
-    if filled:
+    filled = [change.field for change in changes if change.kind == "fill" and change.field != REMARKS]
+    if filled and not renames_only:
         phrases.append("Added " + _join_labels(filled))
+    if renames_only:
+        changes = renamed
     text = "; ".join(phrases)
     if text and any(change.confidence in VERIFY_LEVELS for change in changes):
         text += " (verify)"
@@ -707,6 +711,12 @@ def plan_sheet(
     remarks: bool = False,
     ip_findings: Optional[Mapping[int, IpFinding]] = None,
     row_prefer: Optional[Mapping[int, Mapping[str, str]]] = None,
+    row_match: Optional[Mapping[int, Tuple[int, str]]] = None,
+    add_filter: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+    mac_format_for: Optional[Callable[[Mapping[str, Any]], Optional[Tuple[str, bool]]]] = None,
+    extra_notes: Optional[Mapping[int, Sequence[Tuple[str, str, str]]]] = None,
+    remark_changes: bool = True,
+    state_remarks: bool = True,
 ) -> SheetPlan:
     """Plan the cell writes for one sheet.
 
@@ -719,6 +729,21 @@ def plan_sheet(
     column when the sheet has none): what was changed, a switch that is
     offline or long unseen, a row that conflicts or repeats another, and, from
     `ip_findings` (keyed by row), whether the row's address is free to use.
+
+    A caller that has already decided which device each row is (an AP
+    register, matched by AP name pattern as well as keys) passes `row_match`:
+    row -> (device position, what matched). It is then the whole answer, and
+    a row it leaves out is unmatched. `add_filter` limits which unmatched
+    devices `add_missing` appends, `mac_format_for` picks a MAC notation per
+    device (a column that writes Cisco and Ruckus MACs differently), and
+    `extra_notes` adds the caller's own (remark, confidence, why) per row.
+    `remark_changes=False` keeps field updates out of the remarks (a rename
+    is still noted), for a sheet whose changes are listed elsewhere.
+    `state_remarks=False` is for a register rather than a status sheet: no
+    Offline or Last seen on a matched row, and on a row that names a device
+    only a confirmed Free to use (old entry); an empty row's address is still
+    noted Free to use or In use. What such remarks an earlier run left is
+    cleared.
     """
     from openpyxl.cell.cell import MergedCell
     plan = SheetPlan(layout)
@@ -728,13 +753,22 @@ def plan_sheet(
     owners: Dict[int, List[int]] = {}
     row_device: Dict[int, Dict[str, Any]] = {}
     row_notes: Dict[int, List[Tuple[str, str, str]]] = {}  # row -> (remark, confidence, why)
+
+    def text_for(name: str, value: Any, device: Mapping[str, Any]) -> Any:
+        style = mac_format_for(device) if name == "mac" and mac_format_for else None
+        return format_mac_as(value, *style) if style else _cell_text_for(layout, name, value)
+
     for row in range(layout.first_row, layout.last_row + 1):
         cells = {name: ws.cell(row=row, column=col).value for name, col in layout.columns.items()}
         if all(_blank(cells.get(name)) for name in IDENTITY_FIELDS):
             continue
         votes: Dict[str, int] = {}
         ambiguous: List[str] = []
-        for kind in IDENTITY_FIELDS:
+        if row_match is not None:
+            decided = row_match.get(row)
+            if decided:
+                votes[decided[1]] = decided[0]
+        for kind in IDENTITY_FIELDS if row_match is None else ():
             if kind not in layout.columns or _blank(cells.get(kind)):
                 continue
             hits = index.lookup(kind, cells[kind])
@@ -771,6 +805,12 @@ def plan_sheet(
                     # Nothing new is said until the operator answers, but a
                     # "Free to use" from when the row was empty is cleared.
                     row_notes.setdefault(row, []).append(("", "certain", "cleared old remark"))
+                    continue
+                named = any(not _blank(cells.get(name)) for name in ("hostname", "serial", "mac"))
+                if not state_remarks and named and finding.state != "free":
+                    # A register's row names its device; whether that device
+                    # answers or was seen lately is status, not the register's.
+                    row_notes.setdefault(row, []).append(("", "certain", "named row in a register"))
                     continue
                 row_notes.setdefault(row, []).append((finding.remark, finding.confidence, finding.why))
             elif ip_findings is not None:
@@ -823,7 +863,7 @@ def plan_sheet(
                 if not _equivalent(name, current, desired):
                     plan.kept.append({"sheet": layout.title, "row": row, "column": layout.headers.get(column, name), "reason": "formula cell left as-is"})
                 continue
-            text = _cell_text_for(layout, name, desired)
+            text = text_for(name, desired, device)
             if _equivalent(name, current, desired):
                 if name not in refresh or _display(current) == _display(text):
                     continue
@@ -848,7 +888,7 @@ def plan_sheet(
     if add_missing:
         next_row = layout.last_row + 1
         for position, device in enumerate(index.devices):
-            if position in plan.matched_devices:
+            if position in plan.matched_devices or (add_filter is not None and not add_filter(device)):
                 continue
             values = {name: device_value(device, name) for name in writable}
             if not any(values.get(name) is not None for name in IDENTITY_FIELDS):
@@ -862,31 +902,35 @@ def plan_sheet(
                                                     field_name=name, device=device, now=now)
                 plan.changes.append(CellChange(
                     layout.title, next_row, column, layout.headers.get(column, name), name, None,
-                    _cell_text_for(layout, name, values[name]), "not in sheet", _device_label(device), "add",
+                    text_for(name, values[name], device), "not in sheet", _device_label(device), "add",
                     confidence, why,
                 ))
+            plan.additions[-1]["position"] = position
             next_row += 1
+    for row, notes in (extra_notes or {}).items():
+        row_notes.setdefault(row, []).extend(notes)
     if remarks:
-        _plan_remarks(ws, plan, row_device, row_notes, now)
+        _plan_remarks(ws, plan, row_device, row_notes, now, renames_only=not remark_changes, state=state_remarks)
     return plan
 
 
 def _plan_remarks(ws: Any, plan: SheetPlan, row_device: Mapping[int, Mapping[str, Any]],
-                  row_notes: Dict[int, List[Tuple[str, str, str]]], now: float) -> None:
+                  row_notes: Dict[int, List[Tuple[str, str, str]]], now: float, *, renames_only: bool = False,
+                  state: bool = True) -> None:
     from openpyxl.cell.cell import MergedCell
     layout = plan.layout
     by_row: Dict[int, List[CellChange]] = {}
     for change in plan.changes:
         by_row.setdefault(change.row, []).append(change)
     for row, changes in by_row.items():
-        noted = change_remark([change for change in changes if change.kind != "refresh"])
+        noted = change_remark([change for change in changes if change.kind != "refresh"], renames_only=renames_only)
         if any(change.kind == "add" for change in changes):
             row_notes.setdefault(row, []).append(("Added, found on network", "strong", "new row from inventory"))
         elif noted:
             worst = min((change.confidence for change in changes), key=CONFIDENCE_LEVELS.index)
             row_notes.setdefault(row, []).append((noted, worst, "row updated"))
     for row, device in row_device.items():
-        status = state_remark(device, now)
+        status = state_remark(device, now) if state else ""
         # Run for every matched row, so a stale "Offline" or "Free to use" is cleared.
         row_notes.setdefault(row, []).append((status, "fair" if status else "certain", "switch state"))
     column = layout.columns.get(REMARKS)
@@ -1003,7 +1047,9 @@ def apply_plans(wb: Any, plans: Sequence[SheetPlan], *, shade: bool = True, comm
                 end_row = int(re.sub(r"[A-Z]", "", end))
                 start_row = int(re.sub(r"[A-Z]", "", start))
                 if start_row <= plan.layout.header_row <= end_row and end_row >= plan.layout.last_row:
-                    table.ref = f"{start}:{re.sub(r'[0-9]', '', end)}{last}"
+                    # Grow only: a table already reaching past the new rows
+                    # (a whole-column table) keeps its reach.
+                    table.ref = f"{start}:{re.sub(r'[0-9]', '', end)}{max(last, end_row)}"
                     if table.autoFilter is not None:
                         table.autoFilter.ref = table.ref
     return applied

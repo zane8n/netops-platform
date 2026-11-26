@@ -457,7 +457,12 @@ The plain bundle carries the profile's configuration (controllers, site
 filters, subnets, aliases, channels, drivers, the SSH `known_hosts`) and the
 inventory caches, so the first command on the new machine already knows the
 network. `--with-state` adds the memory (identity history, merges, your
-review answers) and the configuration backups. `--with-secrets` adds the SNMP
+review answers), the device configuration backups from wherever
+`default_backup_dir` points, and the profile's data files: the register
+workbooks with their history, and the workbook and network-map backups.
+It leaves out `manual-backups` (database snapshots taken before risky
+changes, which the exported memory supersedes) and the traffic collector's
+identity, so two machines never report as one collector. `--with-secrets` adds the SNMP
 communities and encrypts the whole file with a passphrase (asked, or from
 `NETRUNE_BUNDLE_PASSPHRASE`). The SSH password vault and named secrets are
 tied to each machine's sudo and are never exported: run `netrune vault set`
@@ -472,6 +477,15 @@ On the new machine, `./install.sh --import ~/site-a-full.tgz.gpg`, or with
 Netrune already installed, `netrune profile import ~/site-a-full.tgz.gpg`
 (`--as NAME` to restore under another name; an existing profile is kept
 unless `--force`, which keeps each replaced file beside the new one).
+The backups land in the new profile's `data/backups`. The import then
+rewrites every path the memory recorded (each backup, each register
+workbook) and `default_backup_dir` to match, so `backup diff` and
+`excel update` work on the new machine even under a different user or home
+directory. The import's output says how many paths it moved.
+
+The bundle is built on disk, not in memory, beside the file you name. Leave
+room there for roughly the compressed database plus one copy of the
+database for its snapshot.
 
 ### 5.6 Root versus non-root operation
 
@@ -1623,6 +1637,52 @@ Shows Cisco WLC observations from join statistics that are not currently joined:
 
 An empty result can mean no unjoined APs, disabled collection, failed SSH, filtered names, or parser drift. Check scan logs before declaring success.
 
+### 11.4a `ap refresh`
+
+```text
+netrune ap refresh <ap> [--switch <switch>] [--even-if-unreachable] [--wait] (--dry-run | --confirm | --last)
+```
+
+Restarts a Cisco AP that keeps dropping off the controller by bouncing its switch port. It does what you would do by hand, with the ping running the whole time, and gives your terminal back as soon as the AP answers again:
+
+1. Pings the AP. If it does not answer, nothing is touched. Add `--even-if-unreachable` for an AP that has hung so badly it no longer pings. From here on it pings the AP every second.
+2. Logs in to the AP's switch and finds the AP in the switch's own CDP/LLDP table (or MAC table). The port it bounces is the one the switch shows, which may differ from Netrune's record. When they differ, it says so.
+3. Refuses, without touching anything, when the port is not plainly this AP's: another neighbour on it (a switch, a phone, a second AP), the AP on two ports, a neighbour that is not a Cisco AP, a port already shut, or a port in a port-channel or trunk group. A trunk port alone is fine, since FlexConnect APs sit on trunks. On Aruba it also refuses a port that is not delivering PoE (`show power-over-ethernet brief` must read `Delivering`), because there the AP is restarted by its power alone. That table is read in the same login as the neighbours.
+4. Backs up the switch.
+5. Once the ping has run 30 seconds (the checks above count towards them), it cuts the AP's power for 10 seconds and restores it, in the same login:
+   - **Cisco:** `shutdown` / `no shutdown`. Shutdown also cuts PoE.
+   - **Aruba AOS-S:** `interface N`, `no power-over-ethernet`, then the port's own PoE line back: plain `power-over-ethernet` on a default port, or `power-over-ethernet critical` where that is set. The link itself is never disabled.
+6. While the AP restarts, backs up again and checks the port's configuration is exactly as it was (and, on Aruba, that PoE is `Delivering` again).
+7. Waits up to 5 minutes for the AP to answer. **The command ends here.**
+8. In the background, watches the AP for 3 minutes and asks the Cisco WLC, for up to 10 minutes, whether it has rejoined **since the bounce**. Both run at once, so this usually takes about 3 minutes. A desktop notice gives the result.
+
+To see the result later, or while it is still being watched:
+
+```bash
+netrune ap refresh SITEA-AP12 --last
+```
+
+Add `--wait` to keep all of it in your terminal instead (no background process, no notice). A second refresh of an AP that is still being watched is refused until the watch ends.
+
+The configuration is **not saved** (`write memory` is never sent). The port ends as it started, so there is nothing to save, and saving would also commit anything else left unsaved on that switch.
+
+Always preview first: `--dry-run` shows the switch, the recorded port, and every step without contacting anything. The terminal part takes about 2 to 3 minutes when the AP comes straight back (most of it is the AP restarting), and the background part 3 to 10 more.
+
+If you press Ctrl+C during the bounce, the run waits for the port to come back up before it stops. If the bounce fails, Netrune logs in again to bring the port up. If that fails too, it prints the exact commands to run on the switch yourself. Closing the terminal after the command has returned does not stop the background watch.
+
+Reading the result:
+
+| Status | Meaning |
+|---|---|
+| `WATCHING` | The command's part went well enough to hand over: the AP answers again. The background part is still running. |
+| `SUCCESS` | The AP went dark, came back, answered steadily, the port's configuration is unchanged, and the controller shows a fresh join. |
+| `ATTENTION` | It is back, but something is not as it should be: it rejoined without restarting (PoE stayed on), it never stopped answering (the bounce may not have reached it), the port's configuration differs, or the controller does not show it rejoined. |
+| `FAILED` | The bounce failed, or the AP did not answer again within 5 minutes. |
+| `BLOCKED` | A check refused it; nothing on the switch was touched. |
+| `STOPPED` | (`--last` only) the background watch ended before it finished, for example because the machine went to sleep. Its log is named. |
+
+The switch must allow writes (`netrune config set device_writes_enabled true`) and be Cisco IOS or Aruba AOS-S. Every run, including the refused ones, is recorded in the audit log.
+
 ### 11.5 `ap on-switch`
 
 ```text
@@ -2173,7 +2233,7 @@ Everything waiting for a person to decide, one question at a time:
 | --- | --- | --- |
 | A switch or AP disappeared and another appeared with matching signals: the same one, or a replacement? | `y` same / `n` different | `y` merges the old record into the new one (as `ap merge`/`inventory merge --confirm` would); `n` keeps them apart and never asks again |
 | Several renamed together under a new site prefix? | `y` / `n` | the same, for each of them |
-| A workbook row names something Netrune never saw and nothing answers: is the address free? | `y` free / `n` allocated | kept, and written by the next `excel sync … --free-ips --confirm` of that workbook |
+| A workbook row names something Netrune never saw and nothing answers: is the address free? | `y` free / `n` allocated | kept, and written by the next `excel sync … --free-ips --confirm` of that workbook (for a workbook Netrune keeps, by its next `excel infra update`) |
 | A workbook row's keys point at two switches: which is it? | `1`, `2`, … | kept, and the next `excel sync … --confirm` updates that row from the chosen key |
 
 `s` skips a question (it is asked again next time), `q` stops. Workbook
@@ -3221,7 +3281,9 @@ Everything too slow for the morning, in one run:
    - `ap neighbors --all`;
    - a spanning-tree sweep;
    - changed-only backups of everything;
-3. realignment;
+3. realignment, then every Excel workbook Netrune keeps for you
+   (`excel update`, section 21A): the register copies written next to the
+   configuration backups, and the status reports refreshed in place;
 4. the week in topology: `topology changes --since 7d` (links added and
    removed, the net change, and a call-out for any scan that lost 100 or more
    links at once), then `map check`, your network map against what the scans
@@ -3262,6 +3324,17 @@ Hello may ask once for the SSH steps; the daily one needs no credentials.
 Exit code 3 (the run finished and left findings for the attention queue) is
 declared a success to systemd (`SuccessExitStatus=3`), so `systemctl --user
 status` no longer shows a run that found something as failed.
+
+A run started by a timer has no terminal, so it speaks through desktop
+notifications instead (Windows toasts under WSL, `notify-send` elsewhere):
+one when it starts, one when it finishes with what it left for you, and, for
+the weekly run, one immediately before the Windows Hello prompt saying that
+Netrune is the one asking and why. A fingerprint request with no such notice
+just before it did not come from a scheduled run. Declining the prompt is
+always safe: the SSH steps wait for `netrune workflow weekly --resume`. The
+notices stay in the Windows notification centre, so a run you were away for is
+still visible afterwards. Runs started at a terminal send none; add
+`Environment=NETRUNE_NOTIFY=0` to a unit to silence its notices.
 
 Every workflow run is recorded (the last 60: workflow, status, steps, which
 were deferred or failed, and whether a timer or a person started it).
@@ -4750,6 +4823,112 @@ the tracker or your notes:
 netrune excel sync ~/network-tracker.xlsx --sheet Inventory --add-missing \
   --fields hostname,ip,manufacturer,platform,model,serial,mac,status,last_seen --confirm
 ```
+
+### Netrune's own copy of your register workbooks (`excel infra`)
+
+Some workbooks have a structure that hardly ever changes: an infrastructure
+workbook whose first sheets are a switch register (one row per management
+address: IP, hostname, model, MAC, location, serial, remarks) and an AP
+register (host name, IP, model, MAC, brand, counts, remarks, location), and a
+Wi-Fi deployment list (date, AP name, in/outdoor, location, status
+`NO`/`P`/`D`). Rather than handing Netrune the file each time, let it learn
+them once and keep its own copy:
+
+```bash
+netrune excel infra learn ~/Downloads/infrastructure.xlsx      # its leading register sheets
+netrune excel infra learn ~/Downloads/wifi-deployment.xlsx     # its first sheet
+netrune excel infra                                            # what Netrune keeps
+```
+
+Netrune recognises each sheet by its header row, keeps only those sheets, and
+leaves your file alone. From then on:
+
+```bash
+netrune excel infra update --dry-run    # what would change
+netrune excel infra update              # bring the copies up to date and write them out
+```
+
+The update writes `<backup folder>/<date>/<name>.xlsx` and a latest
+`<backup folder>/<name>.xlsx` (the backup folder is the one configuration
+backups go to), and the weekly workflow runs it for you.
+
+What it does to each sheet:
+
+- **Switch register**: what `excel sync --free-ips` does. Rows are filled and
+  corrected, and an empty address gets `Free to use` in the Remarks column. If
+  something holds that address or answers on it, it gets `In use (...)`
+  instead. A row naming something Netrune has never seen, with nothing
+  answering on it, becomes a `health review` question. Switches on the
+  network but not on the sheet are appended. If a row's serial or MAC
+  disagrees with its name and address, the address decides, and the cells
+  are shaded red for you to check.
+- **AP register**: each row is matched to an AP in this order:
+  1. by its name;
+  2. by its MAC, which renames a row whose AP was moved and renamed;
+  3. by AP name pattern (same location and AP number), so an old Ruckus row
+     follows the Cisco AP that replaced it under the same number;
+  4. by its address, when the AP number agrees.
+
+  Matched rows are filled and corrected. Clean-up moves these rows to a
+  **Removed APs** sheet, with the reason:
+  - a second row for the same AP;
+  - a placeholder (`AP242`) for a number already in use;
+  - a blank row;
+  - a Ruckus or Cisco AP that neither controller nor any switch has ever
+    reported. The reason says when it was last seen, and whose address it
+    now is.
+
+  Bridges and other makes Netrune does not track are kept, and so is
+  anything a remark marks as planned or spare. APs on the network but not on
+  the sheet are appended, located by their uplink switch's row.
+- **Deployment list**: when an AP on the list comes online, its row is marked
+  `D` and dated the day Netrune first discovered it. An AP first discovered
+  after Netrune's records began that is not on the list is appended as `D`.
+  Netrune remembers each AP's first-discovered day for good. APs it already
+  saw on its first day carry no date, rather than a wrong one. Rows you
+  marked `D` yourself are left as you wrote them.
+
+These are registers, not status sheets, so nothing in them says a device is
+online, offline, last seen, or answering: that changes with where the laptop
+is, not with the network you own. The only address notes are on empty
+addresses (`Free to use`, or `In use (...)` when something holds it). A run
+that cannot ping, off the site network, uses the answers of the last run that
+could, so the copy does not change because of where you ran it.
+
+Every cell written is shaded by confidence, as `excel sync` shades it, and
+listed with its date on the **Netrune changes** sheet. Both keep everything
+since you last carried the changes over. To carry them into your own copy,
+either replace the two sheets with these (right-click the tab > Move or
+Copy), or copy the shaded cells. Then start a new period:
+
+```bash
+netrune excel infra update --fresh
+```
+
+If colleagues have edited your copy since, learn it again (`excel infra learn
+<file> --confirm`) so Netrune works from it. Its previous copy is kept in
+the profile's `registers/history/`.
+
+### Every workbook at once (`excel update`)
+
+```bash
+netrune excel update --dry-run     # what would be updated
+netrune excel update               # all of it
+```
+
+One command for every workbook Netrune keeps or has written:
+
+- the register copies, exactly as `excel infra update` does them (the same
+  options: `--fresh`, `--no-probe`, `--output-dir`);
+- every status workbook `excel report` wrote. Each is written again in place,
+  with the same reports and the same span counted back from today, and the
+  previous file is kept in the profile's `excel-backups/` folder.
+
+A status workbook that is open in Excel is skipped and listed, and one you
+have deleted is forgotten. Reports written before `excel update` existed are
+found from the audit trail. To stop refreshing one:
+`netrune excel update --forget ~/old-report.xlsx`. The weekly workflow runs
+`excel update`, so all of them are at most a week old.
 
 ## 22. Local Interfaces
 

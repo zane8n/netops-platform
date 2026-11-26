@@ -6,7 +6,8 @@ queue so the morning check can end on a clean slate:
 - identity swap candidates (a switch or AP that disappeared and one that
   appeared with matching signals: the same hardware, or a replacement?) and
   site-rename clusters of them;
-- workbook questions from `excel inspect/sync --free-ips`: an address whose
+- workbook questions from `excel inspect/sync --free-ips` (and `excel infra
+  update`, for the workbooks Netrune keeps): an address whose
   row names something Netrune never saw and nothing answers (free?), and a
   row whose keys point at two switches (which is it?).
 
@@ -154,13 +155,15 @@ def apply(app: Any, item: Dict[str, Any], choice: str) -> Tuple[str, bool]:
         parts = ([f"merged {merged}"] if merged else []) + ([f"recorded {closed} as the same (already one record)"] if closed else [])
         return "; ".join(parts) + ".", bool(merged)
     from netops_platform.excel_cli import record_answer
+    from netops_platform.excel_infra import is_register
     entry = item["entry"]
+    writer = "the next excel infra update" if is_register(app, entry["workbook"]) else "the next excel sync"
     if item["kind"] == "excel-free":
         record_answer(app, entry["workbook"], entry["sheet"], "free", entry["ip"], "accepted" if choice == "y" else "rejected")
-        return ("marked free" if choice == "y" else "kept allocated") + "; the next excel sync writes it.", False
+        return ("marked free" if choice == "y" else "kept allocated") + f"; {writer} writes it.", False
     kind, device = item["votes"][int(choice) - 1]
     record_answer(app, entry["workbook"], entry["sheet"], "prefer", entry["row"], {"kind": kind, "label": entry.get("label", "")})
-    return f"row follows its {kind} ({device}); the next excel sync writes it.", False
+    return f"row follows its {kind} ({device}); {writer} writes it.", False
 
 
 def _valid(item: Dict[str, Any], choice: str) -> bool:
@@ -172,8 +175,13 @@ def _finish(app: Any, resync: bool, answered_books: Sequence[str]) -> List[str]:
     if resync:
         app.state.sync_derived_state()
         app.state.export_flat_files()
+    from netops_platform.excel_infra import is_register
     for book in sorted(set(answered_books)):
-        lines.append(f"Write your answers into {Path(book).name}: netrune excel sync '{book}' --free-ips --confirm")
+        if is_register(app, book):
+            lines.append(f"Netrune's copy of {Path(book).stem} takes your answers at its next update (weekly, or now: "
+                         "netrune excel infra update)")
+        else:
+            lines.append(f"Write your answers into {Path(book).name}: netrune excel sync '{book}' --free-ips --confirm")
     return lines
 
 

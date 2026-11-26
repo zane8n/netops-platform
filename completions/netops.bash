@@ -12,7 +12,7 @@ _netrune_complete() {
     if (( COMP_CWORD == 2 )); then
         case "$domain" in
             inventory) COMPREPLY=( $(compgen -W 'scan list details activity forget merge merges unmerge import-flat export-flat' -- "$cur") ) ;;
-            ap) COMPREPLY=( $(compgen -W 'scan controller neighbors list unjoined show on-switch moves timeline merge merges unmerge' -- "$cur") ) ;;
+            ap) COMPREPLY=( $(compgen -W 'scan controller neighbors list refresh unjoined show on-switch moves timeline merge merges unmerge' -- "$cur") ) ;;
             topology) COMPREPLY=( $(compgen -W 'scan stp links show check update import init edit export file tree changes timeline' -- "$cur") ) ;;
             memory) COMPREPLY=( $(compgen -W 'refresh switch device ip mac port timeline explain export prune' -- "$cur") ) ;;
             health) COMPREPLY=( $(compgen -W 'check status offline review attention timeline' -- "$cur") ) ;;
@@ -36,7 +36,7 @@ _netrune_complete() {
             setup) COMPREPLY=( $(compgen -W 'poller local' -- "$cur") ) ;;
             traffic) COMPREPLY=( $(compgen -W 'list watch ping subscribe name push dashboard health unwatch pause resume interval status interfaces poll daemon exporter backfill stack export pull remote verify report show' -- "$cur") ) ;;
             path) COMPREPLY=( $(compgen -W 'inspect findings history show' -- "$cur") ) ;;
-            excel) COMPREPLY=( $(compgen -W 'inspect sync export report' -- "$cur") ) ;;
+            excel) COMPREPLY=( $(compgen -W 'inspect sync export update infra report' -- "$cur") ) ;;
             support) COMPREPLY=( $(compgen -W 'bundle' -- "$cur") ) ;;
         esac
     fi

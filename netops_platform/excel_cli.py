@@ -14,6 +14,7 @@ import datetime as dt
 import errno
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -34,6 +35,7 @@ INSPECT_USAGE = ("netrune excel inspect <workbook.xlsx> [--sheet NAME|N[,...]] [
                  "[--refresh LIST|all] [--remarks] [--free-ips]")
 EXPORT_USAGE = "netrune excel export <tracker.xlsx> [--migration-rows N] [--confirm]"
 REPORT_USAGE = "netrune excel report <reports.xlsx> [--report LIST] [--since 30d|12w|6m|YYYY-MM-DD|all] [--confirm]"
+UPDATE_USAGE = "netrune excel update [--fresh] [--no-probe] [--output-dir DIR] [--forget PATH] [--dry-run]"
 
 VALUE_OPTIONS = {"--sheet", "--map", "--fields", "--refresh", "--prefer", "--output", "--migration-rows",
                  "--accept-free", "--reject-free", "--report", "--since"}
@@ -192,9 +194,11 @@ def _ip_usage(app: Any) -> Tuple[Dict[str, str], Dict[str, Tuple[str, int]], Dic
     from netops_platform.core import GlobalOptions
     known: Dict[str, str] = {}
     details: Dict[str, Dict[str, Any]] = {}
+    from netops_platform.devices import is_switch_row
     for row in app.inventory_rows("", GlobalOptions(limit=1_000_000)):
         name = excel._host_label(row.get("name") or row.get("hostname") or row.get("ip"))
-        label = ("switch " if row.get("kind") == "device" else "AP ") + name
+        # A switch seen only as a neighbour sits in the AP table; it is still a switch.
+        label = ("switch " if row.get("kind") == "device" or is_switch_row(row) else "AP ") + name
         for address in [row.get("ip"), *(row.get("addresses") or [])]:
             if excel.ip_key(address):
                 known.setdefault(excel.ip_key(address), label)
@@ -237,45 +241,63 @@ def _ask_free(candidate: Dict[str, Any]) -> str:
     return answer[:1]
 
 
+def probe_addresses(addresses: Sequence[str], opts: Any) -> Tuple[Dict[str, str], str]:
+    """What answers on each address ("answers ping", "answers on port N", or
+    ""), and a note on ports this machine's path fakes. Raises ExcelError when
+    the path fakes ping replies too, since then nothing can be told apart."""
+    to_probe = sorted(set(addresses))
+    if not to_probe:
+        return {}, ""
+    if len(to_probe) > MAX_FREE_IP_CHECKS:
+        raise excel.ExcelError(f"--free-ips would probe {len(to_probe)} addresses (limit {MAX_FREE_IP_CHECKS}); "
+                               "narrow it with --sheet.")
+    if sys.stderr.isatty() and not getattr(opts, "json", False):
+        print(f"Checking {len(to_probe)} address(es) Netrune holds no device for...", file=sys.stderr, flush=True)
+    fake_ping, intercepted = _probe_calibration()
+    if fake_ping:
+        raise excel.ExcelError("This machine gets ping replies from addresses that do not exist (a NAT or VPN answers "
+                               "for them), so it cannot tell a free address from a used one. Run --free-ips from a "
+                               "machine on the plant network.")
+    ports = tuple(port for port in PROBE_PORTS if port not in intercepted)
+    note = ""
+    if intercepted:
+        note = (f"Ports {', '.join(map(str, intercepted))} answer for addresses that do not exist from this machine "
+                "(a proxy on the path), so they were not counted as a sign of use.")
+    workers = min(64, max(32, int(getattr(opts, "workers", 0) or 0)), len(to_probe))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="excel-free-ip") as pool:
+        return dict(zip(to_probe, pool.map(lambda ip: _probe_ip(ip, ports), to_probe))), note
+
+
+def free_ip_candidates(app: Any, layouts: List[Tuple[Any, excel.SheetLayout]], index: excel.DeviceIndex) -> List[str]:
+    """The addresses a free-IP check would probe: every candidate row's
+    address Netrune does not already hold, empty rows included (something
+    answering is in use whatever the sheet says)."""
+    known = _ip_usage(app)[0]
+    return sorted({row["ip"] for ws, layout in layouts for row in excel.ip_candidates(ws, layout, index)
+                   if row["ip"] not in known})
+
+
 def _free_ip_findings(app: Any, layouts: List[Tuple[Any, excel.SheetLayout]], index: excel.DeviceIndex, opts: Any,
                       options: Dict[str, Any], *, interactive: bool = False,
-                      answers: Optional[Dict[str, Dict[str, Any]]] = None) -> Tuple[Dict[str, Dict[int, excel.IpFinding]], str]:
+                      answers: Optional[Dict[str, Dict[str, Any]]] = None,
+                      replies: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Dict[int, excel.IpFinding]], str]:
     """Each sheet's rows -> what the free-IP rule says about their address.
 
     Empty rows are judged from Netrune's memory alone. Rows naming something
     Netrune never saw are probed; a silent one is free only once the operator
     agrees: --accept-free/--reject-free, the answer kept in its remark from a
     previous run, an answer given in `health review`, or (interactive
-    --confirm) a question per row.
+    --confirm) a question per row. A caller that has probed already passes
+    `replies` and nothing is probed again.
     """
     candidates = [row for ws, layout in layouts for row in excel.ip_candidates(ws, layout, index)]
     if not candidates:
         return {}, ""
     known, history, details = _ip_usage(app)
     now = time.time()
-    # Every address Netrune does not already hold is probed, empty rows
-    # included: something answering is in use whatever the sheet says.
-    to_probe = sorted({row["ip"] for row in candidates if row["ip"] not in known})
-    if len(to_probe) > MAX_FREE_IP_CHECKS:
-        raise excel.ExcelError(f"--free-ips would probe {len(to_probe)} addresses (limit {MAX_FREE_IP_CHECKS}); "
-                               "narrow it with --sheet.")
-    replies: Dict[str, str] = {}
     note = ""
-    if to_probe:
-        if sys.stderr.isatty() and not getattr(opts, "json", False):
-            print(f"Checking {len(to_probe)} address(es) Netrune holds no device for...", file=sys.stderr, flush=True)
-        fake_ping, intercepted = _probe_calibration()
-        if fake_ping:
-            raise excel.ExcelError("This machine gets ping replies from addresses that do not exist (a NAT or VPN answers "
-                                   "for them), so it cannot tell a free address from a used one. Run --free-ips from a "
-                                   "machine on the plant network.")
-        ports = tuple(port for port in PROBE_PORTS if port not in intercepted)
-        if intercepted:
-            note = (f"Ports {', '.join(map(str, intercepted))} answer for addresses that do not exist from this machine "
-                    "(a proxy on the path), so they were not counted as a sign of use.")
-        workers = min(64, max(32, int(getattr(opts, "workers", 0) or 0)), len(to_probe))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="excel-free-ip") as pool:
-            replies = dict(zip(to_probe, pool.map(lambda ip: _probe_ip(ip, ports), to_probe)))
+    if replies is None:
+        replies, note = probe_addresses([row["ip"] for row in candidates if row["ip"] not in known], opts)
     accept, reject = _ip_list(options, "--accept-free"), _ip_list(options, "--reject-free")
 
     def decide(row: Dict[str, Any], answer_all: str = "") -> str:
@@ -679,6 +701,7 @@ def _write_reports(app: Any, rest: List[str], opts: Any) -> int:
         return CONFIRM_REQUIRED
     data = excel_reports.collect(app, since)
     summary = [{"report": name, "sheet": excel_reports.REPORTS[name].sheet, "rows": len(data[name])} for name in names]
+    since_spec = str(getattr(opts, "since", "") or options.get("--since") or "")
     if opts.dry_run:
         app.emit({"ok": True, "destination": str(destination), "period": period, "reports": summary}, opts,
                  f"Would write {destination} covering {period}:\n" + app.render_table(summary, ["report", "sheet", "rows"]))
@@ -688,17 +711,145 @@ def _write_reports(app: Any, rest: List[str], opts: Any) -> int:
     result = _atomic_save(None, destination, build=lambda path: excel_reports.build(data, path, names, period=period))
     excel.load_workbook(destination)  # read back: a file Excel cannot open is not a success
     app.state.record_audit_event("excel", "excel-report", target=str(destination), result="success",
-                                 detail={**result, "period": period, "backup": str(backup or "")})
+                                 detail={**result, "period": period, "since": since_spec, "backup": str(backup or "")})
+    remember_status_workbook(app, destination, names, since_spec)
     lines = [f"Wrote {destination} covering {period}:", app.render_table(summary, ["report", "sheet", "rows"])]
     if data["_notes"].get("switch_rows_in_ap_inventory"):
         lines.append(f"{data['_notes']['switch_rows_in_ap_inventory']} row(s) in the AP inventory are switches seen as neighbours "
                      "and were left out of the AP sheets.")
     if backup:
         lines.append(f"Previous file backed up to {backup}.")
-    lines.append("Each report's definition is on the Report Info sheet.")
+    lines.append("Each report's definition is on the Report Info sheet. `netrune excel update` refreshes it (with every "
+                 "other workbook Netrune keeps) whenever you like; the weekly workflow does too.")
     app.emit({"ok": True, "destination": str(destination), "backup": str(backup or ""), "period": period,
               "reports": summary}, opts, "\n".join(lines))
     return SUCCESS
+
+
+# Status workbooks (`excel report` output) Netrune remembers writing, so
+# `excel update` can refresh them all at once: {path: {reports, since, written_at}}.
+STATUS_MARKER = "excel_status_workbooks"
+
+
+def _since_from_period(period: str) -> str:
+    """The --since an earlier report was written with, read back from its period label."""
+    if period == "all history":
+        return "all"
+    match = re.match(r"last (\d+) days", period or "")
+    if match:
+        return f"{match.group(1)}d"
+    match = re.match(r"since (\d{4}-\d{2}-\d{2})$", period or "")
+    return match.group(1) if match else ""
+
+
+def status_workbooks(app: Any) -> Dict[str, Dict[str, Any]]:
+    """Every status workbook Netrune has written and still finds. Before the
+    first is remembered, the audit trail of earlier `excel report` runs stands
+    in, so reports written before this existed are refreshed too."""
+    from netops_platform import excel_reports
+    raw = app.state.get_marker(STATUS_MARKER)
+    if raw:
+        value = _marker(app, STATUS_MARKER)
+        return {path: entry for path, entry in value.items() if isinstance(entry, dict)}
+    found: Dict[str, Dict[str, Any]] = {}
+    for row in app.state.rows("SELECT created_at, target, detail_json FROM audit_events WHERE action='excel-report' "
+                              "AND result='success' ORDER BY id"):
+        try:
+            detail = json.loads(row.get("detail_json") or "{}")
+        except ValueError:
+            continue
+        names = [name for name in (detail.get("rows") or {}) if name in excel_reports.REPORTS]
+        if row.get("target") and Path(row["target"]).exists():
+            found[row["target"]] = {"reports": names, "written_at": int(row["created_at"]),
+                                    "since": str(detail.get("since") or _since_from_period(str(detail.get("period") or "")))}
+    return found
+
+
+def remember_status_workbook(app: Any, path: Path, names: Sequence[str], since: str) -> None:
+    workbooks = status_workbooks(app)
+    workbooks[str(Path(path).resolve())] = {"reports": list(names), "since": since, "written_at": int(time.time())}
+    app.state.set_marker(STATUS_MARKER, json.dumps(workbooks, sort_keys=True))
+
+
+def refresh_status_workbooks(app: Any, opts: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Write every remembered status workbook again, as `excel report` first
+    wrote it (the same reports, the same span counted back from today)."""
+    from netops_platform import excel_reports
+    workbooks = status_workbooks(app)
+    now = time.time()
+    rows: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    collected: Dict[int, Any] = {}
+    for path, entry in sorted(workbooks.items()):
+        target = Path(path)
+        names = [name for name in entry.get("reports") or [] if name in excel_reports.REPORTS] or list(excel_reports.REPORTS)
+        if not target.exists():
+            rows.append({"workbook": path, "result": "no longer there; forgotten", "period": "", "rows": ""})
+            if not opts.dry_run:
+                workbooks.pop(path)
+            continue
+        lock = excel.excel_lock_file(target)
+        if lock:
+            rows.append({"workbook": path, "result": f"open in Excel ({lock.name}); not refreshed", "period": "", "rows": ""})
+            continue
+        since, period = excel_reports.parse_since(str(entry.get("since") or ""), now)
+        if since not in collected:  # one collection per span, shared by the workbooks that use it
+            collected[since] = excel_reports.collect(app, since)
+        data = collected[since]
+        counts = sum(len(data[name]) for name in names)
+        if opts.dry_run:
+            rows.append({"workbook": path, "result": "would refresh", "period": period, "rows": counts})
+            continue
+        try:
+            backup = _backup(app, target)
+            result = _atomic_save(None, target, build=lambda temporary: excel_reports.build(data, temporary, names, period=period))
+            excel.load_workbook(target)
+        except (OSError, excel.ExcelError) as exc:
+            problems.append(f"{target}: {exc}")
+            rows.append({"workbook": path, "result": f"failed: {exc}", "period": period, "rows": ""})
+            continue
+        app.state.record_audit_event("excel", "excel-report", target=str(target), result="success",
+                                     detail={**result, "period": period, "since": entry.get("since") or "",
+                                             "backup": str(backup), "refreshed_by": "excel update"})
+        entry["written_at"] = int(now)
+        rows.append({"workbook": path, "result": "refreshed", "period": period, "rows": counts})
+    if not opts.dry_run:
+        app.state.set_marker(STATUS_MARKER, json.dumps(workbooks, sort_keys=True))
+    return rows, problems
+
+
+def _update_all(app: Any, rest: List[str], opts: Any) -> int:
+    """`excel update`: every workbook Netrune keeps or wrote, at once -- the
+    register copies (`excel infra update`) and the status workbooks."""
+    from netops_platform import excel_infra
+    from netops_platform.core import INTERNAL, SUCCESS
+    positional, options = excel_infra._parse(rest, values=excel_infra.UPDATE_VALUES | {"--forget"},
+                                             flags=excel_infra.UPDATE_FLAGS)
+    if positional:
+        raise excel.ExcelError("excel update takes no workbook: it updates every one Netrune keeps. "
+                               "For one file use excel sync or excel report.")
+    if options.get("--forget"):
+        target = str(Path(os.path.expanduser(str(options["--forget"]))).resolve())
+        workbooks = status_workbooks(app)
+        if target not in workbooks:
+            raise excel.ExcelError(f"Netrune does not refresh {target}. It refreshes: {', '.join(sorted(workbooks)) or 'none'}.")
+        workbooks.pop(target)
+        app.state.set_marker(STATUS_MARKER, json.dumps(workbooks, sort_keys=True))
+        app.emit({"ok": True, "forgotten": target}, opts, f"{target} is no longer refreshed by excel update (the file is left as it is).")
+        return SUCCESS
+    register_payload, register_text, register_code = excel_infra.update_registers(app, options, opts)
+    rows, problems = refresh_status_workbooks(app, opts)
+    parts = ["Register workbooks", register_text, "", "Status workbooks"]
+    if rows:
+        parts.append(app.render_table(rows, ["workbook", "result", "period", "rows"]))
+    else:
+        parts.append("None yet: write one with `netrune excel report <file.xlsx>` and excel update keeps it current.")
+    if problems:
+        parts.append("Problems:\n  " + "\n  ".join(problems))
+    code = INTERNAL if problems or register_code == INTERNAL else register_code
+    app.emit({"ok": code == SUCCESS, "registers": register_payload, "status_workbooks": rows, "problems": problems,
+              "dry_run": bool(opts.dry_run)}, opts, "\n".join(parts))
+    return code
 
 
 def dispatch(app: Any, args: List[str], opts: Any) -> int:
@@ -707,10 +858,13 @@ def dispatch(app: Any, args: List[str], opts: Any) -> int:
         return SUCCESS
     verb = args[0] if args else "inspect"
     rest = args[1:]
+    if verb == "infra":
+        from netops_platform import excel_infra
+        return excel_infra.dispatch(app, rest, opts)
     handlers = {"inspect": (_inspect, INSPECT_USAGE), "sync": (_sync, SYNC_USAGE), "export": (_export, EXPORT_USAGE),
-                "report": (_write_reports, REPORT_USAGE)}
+                "report": (_write_reports, REPORT_USAGE), "update": (_update_all, UPDATE_USAGE)}
     if verb not in handlers:
-        return app.usage_error("excel", verb, opts, f"Unknown excel action: {verb}", "netrune excel <inspect|sync|export|report>", VALIDATION)
+        return app.usage_error("excel", verb, opts, f"Unknown excel action: {verb}", "netrune excel <inspect|sync|export|report|infra|update>", VALIDATION)
     handler, usage = handlers[verb]
     try:
         return handler(app, rest, opts)

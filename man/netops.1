@@ -111,6 +111,9 @@ netrune ap neighbors --all - Read switches' CDP/LLDP neighbour tables over SSH a
 .B ap-on-switch
 netrune ap on-switch '<target>' - Show canonical APs attached to a switch or site.
 .TP
+.B ap-refresh
+netrune ap refresh '<ap>' - Restart a Cisco AP by cutting its port's power for 10 s (Cisco: shutdown; Aruba AOS-S: PoE off and on; nothing saved) under a continuous ping. Returns once it answers again; the steady watch and the controller rejoin check (up to 10 min) finish in the background. Preview here; confirmed runs stay in the CLI.
+.TP
 .B ap-scan
 netrune ap scan - Refresh AP inventory.
 .TP
@@ -417,6 +420,18 @@ netrune diagnose throughput '<target>' - Measure TCP receiver goodput between th
 .B excel-export
 netrune excel export '<workbook>' - Write a new inventory, summary, and migration tracker workbook from Netrune's inventory.
 .TP
+.B excel-infra
+netrune excel infra status - List the register workbooks Netrune keeps its own copy of (switch register, AP register, deployment list), when each was learned and updated, where the latest copy is, and how many APs have a first-discovered date.
+.TP
+.B excel-infra-forget
+netrune excel infra forget '<name>' --confirm - Stop keeping a register workbook; its last copy moves to the history folder.
+.TP
+.B excel-infra-learn
+netrune excel infra learn '<workbook>' - Copy a workbook's register sheets (its leading switch register, AP register, or deployment list, read from the headers) into Netrune's profile once; from then on Netrune keeps that copy current. --confirm to replace one already learned.
+.TP
+.B excel-infra-update
+netrune excel infra update - Bring Netrune's copies of the register workbooks up to date from the inventory (switch rows and free addresses, AP rows matched and cleaned up, new APs, deployments marked D with the day first discovered) and write a dated copy and a latest copy next to the configuration backups. Preview with --dry-run.
+.TP
 .B excel-inspect
 netrune excel inspect '<workbook>' - Match a workbook's rows to Netrune switches and report what is out of date, without writing.
 .TP
@@ -425,6 +440,9 @@ netrune excel report '<workbook>' - Write active AP/switch, transition, and swit
 .TP
 .B excel-sync
 netrune excel sync '<workbook>' --dry-run - Fill and update a workbook's switch rows from Netrune's inventory. Apply explicitly in the CLI with --confirm.
+.TP
+.B excel-update
+netrune excel update - Update every workbook Netrune keeps or wrote at once: the register copies (excel infra update) and every status workbook excel report wrote. Preview with --dry-run.
 .TP
 .B health-attention
 netrune health attention - Show health, topology, AP movement, and backup items needing review.

@@ -654,6 +654,32 @@ discover_cisco_wlc_aps() {
     return 0
 }
 
+# One AP's standing on the Cisco WLC, for `netrune ap refresh`: one GETBULK
+# pass over the AP-name column to find its row (indexed by radio MAC), then a
+# single GET of that row's operation status, address, Ethernet MAC, uptime and
+# join uptime. Output is `-On` walk text, decoded by wlc.cisco_aps like a full
+# poll. An AP absent from the name column is not joined; that prints only the
+# name walk. Nothing is written: no cache, no sidecar, no inventory.
+wlc_ap_state() {
+    local name="${1:-}" ctrl_ip="${CONFIG[cisco_wlc_ip]:-}" ctrl_comm="${CREDS[cisco_wlc_comm]:-}" names index
+    [[ -n "$name" ]] || { log_error "Usage: netrune-discovery --wlc-ap-state <ap-name>"; return 2; }
+    [[ -n "$ctrl_ip" ]] || { log_error "No Cisco WLC is configured (cisco_wlc_ip)."; return 5; }
+    names=$(netops_snmp_bulkwalk "$ctrl_ip" .1.3.6.1.4.1.14179.2.2.1.1.3 "$ctrl_comm") || {
+        log_error "Cisco WLC $ctrl_ip did not answer the AP-name walk."; return 4; }
+    printf '%s\n' "$names"
+    index=$(awk -v want="${name,,}" '
+        index($0, ".1.3.6.1.4.1.14179.2.2.1.1.3.") == 1 {
+            split($0, parts, " = "); value = parts[2]
+            sub(/^STRING: /, "", value); gsub(/"/, "", value)
+            if (tolower(value) == want) { oid = parts[1]; sub(/^\.1\.3\.6\.1\.4\.1\.14179\.2\.2\.1\.1\.3\./, "", oid); print oid; exit }
+        }' <<< "$names")
+    [[ -n "$index" ]] || return 0
+    netops_snmp_get_numeric "$ctrl_ip" "$ctrl_comm" \
+        ".1.3.6.1.4.1.14179.2.2.1.1.6.$index" ".1.3.6.1.4.1.14179.2.2.1.1.19.$index" ".1.3.6.1.4.1.14179.2.2.1.1.33.$index" \
+        ".1.3.6.1.4.1.9.9.513.1.1.1.1.6.$index" ".1.3.6.1.4.1.9.9.513.1.1.1.1.7.$index" || {
+        log_error "Cisco WLC $ctrl_ip did not answer the GET for $name."; return 4; }
+}
+
 refresh_pingable_ap_status() {
     local timeout_val="${CONFIG[ping_timeout]:-1}" now targets results checked_count workers db_tmp
     [[ -s "$AP_DB" ]] || return 0
@@ -1344,6 +1370,7 @@ ${BOLD}COMMANDS:${NC}
                                  Fields: host, plat, model, serial, mac
   ${GREEN}--db-delete${NC} <IP>          Delete a device from database
   ${GREEN}--discover-aps${NC}              Discover Access Points from controllers/switches
+  ${GREEN}--wlc-ap-state${NC} <name>      One AP's standing on the Cisco WLC (read-only SNMP)
   ${GREEN}--discover-neighbors${NC}        Discover neighboring switches via LLDP/CDP
   ${GREEN}--topology <TARGET>${NC}         Display network topology diagram
   ${GREEN}--topology-changes${NC}           Show topology changes detected from neighbor snapshots
@@ -1612,6 +1639,7 @@ case "$1" in
     --db-edit) edit_db_record "$2" "$3" "$4" ;;
     --db-delete) delete_db_record "$2" ;;
     --discover-aps) discover_aps ;;
+    --wlc-ap-state) wlc_ap_state "${2:-}" ;;
     --discover-neighbors) discover_neighbors ;;
     --topology) show_neighbor_diagram "$2" ;;
     --topology-changes) show_topology_changes false ;;

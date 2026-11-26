@@ -184,6 +184,22 @@ def cisco_aps(text: str) -> List[ControllerAP]:
     return sorted(aps, key=lambda ap: (ap.name.lower(), ap.mac))
 
 
+def cisco_ap_state(text: str, name: str = "", mac: str = "") -> Optional[ControllerAP]:
+    """One AP out of `netrune-discovery --wlc-ap-state`: the name column of
+    every AP plus one GET of the named AP's row. Matched by name, then by
+    Ethernet MAC; None when the controller lists no such AP (not joined)."""
+    wanted_name = (name or "").strip().lower()
+    wanted_mac = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    candidates = cisco_aps(text)
+    for ap in candidates:
+        if wanted_name and ap.name.lower() == wanted_name:
+            return ap
+    for ap in candidates:
+        if wanted_mac and len(wanted_mac) == 12 and re.sub(r"[^0-9a-f]", "", ap.mac) == wanted_mac:
+            return ap
+    return None
+
+
 def dotted_mac(text: str) -> str:
     """`0c75.bd12.3456`, `0c:75:bd:12:34:56`, or bare hex as `0c:75:bd:12:34:56`; anything else empty."""
     digits = re.sub(r"[^0-9a-f]", "", (text or "").lower())

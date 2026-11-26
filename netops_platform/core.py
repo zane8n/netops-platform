@@ -42,6 +42,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
+from netops_platform import desktop_notify
 from netops_platform.ask import NaturalAskEngine
 from netops_platform.device_cli import DeviceCommandsMixin
 from netops_platform.devices import REGISTRY as DEVICE_DRIVERS
@@ -602,6 +603,7 @@ INSERT OR IGNORE INTO schema_meta(key,value,updated_at) VALUES('schema_version',
 CREATE TABLE IF NOT EXISTS devices(ip TEXT PRIMARY KEY,hostname TEXT,platform TEXT,model TEXT,serial TEXT,mac TEXT,source TEXT,last_seen INTEGER,status TEXT);
 CREATE TABLE IF NOT EXISTS aps(ip TEXT PRIMARY KEY,name TEXT,platform TEXT,switch_ip TEXT,switch_name TEXT,switch_port TEXT,mac TEXT,last_seen INTEGER,status TEXT);
 CREATE TABLE IF NOT EXISTS ap_controller_state(mac TEXT NOT NULL,controller_ip TEXT NOT NULL,controller TEXT,name TEXT,ip TEXT,model TEXT,serial TEXT,firmware TEXT,status TEXT,uptime_s INTEGER,join_uptime_s INTEGER,polled_at INTEGER,detail TEXT,PRIMARY KEY(mac,controller_ip));
+CREATE TABLE IF NOT EXISTS ap_first_seen(ap_key TEXT PRIMARY KEY,name TEXT,mac TEXT,serial TEXT,ip TEXT,model TEXT,first_seen INTEGER NOT NULL,witnessed INTEGER NOT NULL DEFAULT 0,recorded_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS neighbors(local_ip TEXT,local_name TEXT,local_port TEXT,remote_name TEXT,remote_port TEXT,remote_ip TEXT,PRIMARY KEY(local_ip,local_port,remote_name,remote_port));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,action TEXT NOT NULL,command TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER,started_at INTEGER,finished_at INTEGER,exit_code INTEGER,read_only INTEGER NOT NULL DEFAULT 1,writes_local INTEGER NOT NULL DEFAULT 0,request_json TEXT,result_json TEXT,summary TEXT,duration_ms INTEGER,actor TEXT,actor_uid INTEGER,session_id TEXT,reason TEXT,ticket TEXT,preview_hash TEXT,parent_job_id TEXT,workflow_step TEXT);
 CREATE TABLE IF NOT EXISTS job_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT NOT NULL,created_at INTEGER NOT NULL,stream TEXT NOT NULL,line TEXT NOT NULL,event_type TEXT NOT NULL DEFAULT 'log',phase TEXT,progress_current INTEGER,progress_total INTEGER,payload_json TEXT);
@@ -3099,6 +3101,7 @@ HELP_TOPICS: Dict[str, Dict[str, Any]] = {
             "controller": {"usage": "netrune ap controller [pattern] [--limit N]", "about": "Show what the wireless controllers last reported for each AP: name, IP, MAC, model, serial, firmware, the controller's own connection status, uptime, and when the AP scan polled it. JSON adds uptime_s, polled_at, and booted_at (poll time minus uptime).", "args": [{"name":"pattern", "text":"Optional name, IP, MAC, model, serial, firmware, status, controller, or detail (e.g. Disconnect) filter."}], "examples": ["netrune ap controller", "netrune ap controller T300", "netrune ap controller Disconnect --json"]},
             "neighbors": {"usage": "netrune ap neighbors (<switch>[,<switch>...] | --all) [--dry-run]", "about": "Read each switch's own CDP/LLDP neighbour tables over SSH (Cisco: show cdp neighbors detail + show lldp neighbors detail; Aruba AOS-S: show lldp info remote-device, then per-port detail, + show cdp neighbors detail) and record which port every AP is on. A neighbour is an AP on the WLAN capability, an AP model number, or an AP software banner; known switches, self-described switches, and phones are left out. APs are matched to inventory by MAC, then name, then IP; a corrected attachment is recorded through the same import as ap scan, so it appears in ap moves. Read-only on the switches; --dry-run lists the switches and commands without connecting.", "examples": ["netrune ap neighbors --all", "netrune ap neighbors SITE-A-CORE-SW01", "netrune ap neighbors --all --dry-run"]},
             "list": {"usage": "netrune ap list [pattern] [--status ONLINE|OFFLINE]", "about": "Search AP inventory.", "args": [{"name":"pattern", "text":"Optional AP name, IP, platform, switch, or port pattern."}], "examples": ["netrune ap list ZONE10", "netrune ap list --status OFFLINE"]},
+            "refresh": {"usage": "netrune ap refresh <ap> [--switch <switch>] [--even-if-unreachable] [--wait] (--dry-run | --confirm | --last)", "about": "Restart a Cisco AP that keeps dropping off its controller by bouncing its switch port, with a continuous ping watching. Pings the AP (and stops if it does not answer, unless --even-if-unreachable), then keeps pinging it every second; logs in to its switch and finds the port from the switch's own CDP/LLDP (or MAC) table, not the record, refusing a port with any other neighbour, a shut port, or a port-channel member, and on Aruba AOS-S a port not delivering PoE; backs the switch up; 30 s into the ping, cuts the AP's power for 10 s and restores it in one login (Cisco: shutdown / no shutdown, which cuts PoE; Aruba AOS-S: no power-over-ethernet, then the port's own PoE line back, the link left alone). Nothing is saved. While the AP restarts it backs up again to prove the port's configuration is unchanged, then waits up to 5 min for the AP to answer, and returns. In the background it then watches the AP for 3 min and asks the Cisco WLC (up to 10 min) whether it rejoined since the bounce, and shows the result as a desktop notice. Audited; Ctrl+C during the bounce waits for the port to come back.", "args": [{"name":"ap", "text":"AP name, IP, or MAC."}], "options": [{"name":"--switch <switch>", "text":"The switch to log in to, when the record has none or names the controller."}, {"name":"--even-if-unreachable", "text":"Bounce the port even though the AP does not answer ping."}, {"name":"--wait", "text":"Keep the 3-minute watch and the controller check in this terminal instead of the background."}, {"name":"--last", "text":"Show the AP's last refresh: still being watched, or how it ended. Contacts nothing."}], "examples": ["netrune ap refresh SITEA-AP12 --dry-run", "netrune ap refresh SITEA-AP12 --confirm", "netrune ap refresh SITEA-AP12 --last", "netrune ap refresh 192.0.2.40 --switch SW-02 --even-if-unreachable --confirm --wait"]},
             "unjoined": {"usage": "netrune ap unjoined [pattern] [--limit N]", "about": "Show Cisco WLC APs seen in join statistics but not currently joined, with the address each last had and the controller's last failure and disconnect reason. Old hardware of an AP that has since joined under the same name is not listed.", "args": [{"name":"pattern", "text":"Optional AP name/MAC/site filter."}], "examples": ["netrune ap unjoined", "netrune ap unjoined SITE-A --json"]},
             "show": {"usage": "netrune ap show [pattern]", "about": "Alias of ap list for quick lookup.", "examples": ["netrune ap show SITEA"]},
             "on-switch": {"usage": "netrune ap on-switch <switch>", "about": "Show APs currently attached to a switch, using controller and memory state.", "args": [{"name":"switch", "text":"Switch hostname, short name, site token, or IP."}], "examples": ["netrune ap on-switch ZONE10", "netrune ap on-switch SITEAZONE34SW01"]},
@@ -3244,8 +3247,8 @@ HELP_TOPICS: Dict[str, Dict[str, Any]] = {
             "backup-online": {"usage": "netrune workflow backup-online [target]", "about": "Run changed-only backups for online devices.", "examples": ["netrune workflow backup-online ZONE10"]},
             "site-health": {"usage": "netrune workflow site-health <target>", "about": "Latency and filtering checks for a target/site.", "examples": ["netrune workflow site-health google.com"]},
             "ap-audit": {"usage": "netrune workflow ap-audit", "about": "Refresh AP data, recompute memory, show AP moves and attention.", "examples": ["netrune workflow ap-audit"]},
-            "weekly": {"usage": "netrune workflow weekly [--resume]", "about": "Every long-running task: import, reachability, inventory scan, AP scan, topology scan, then over SSH a hardware refresh of every switch (Motherboard serials), AP ports from CDP/LLDP checked against MAC tables, a spanning-tree sweep, and changed-only backups, then realignment, the week's topology changes (topology changes --since 7d), the network map checked against the network (map check), and the attention queue. The SSH steps share one vault session opened before the first of them; when the vault cannot be unlocked they are DEFERRED, the attention queue lists them, and --resume runs just those.", "examples": ["netrune workflow weekly --dry-run", "netrune workflow weekly --resume"]},
-            "schedule": {"usage": "netrune workflow schedule <weekly|daily|status> [--when CALENDAR] [--remove]", "about": "Install (or --remove) a systemd user timer: weekly runs the weekly workflow (default Sun 02:00), daily runs the morning check (default every day 06:30). Persistent=true runs one the laptop missed while off as soon as it is back. Exit 3 (findings for the attention queue) counts as success, so systemd does not list such runs as failed. The weekly service may raise the Windows Hello prompt once for the SSH steps; unanswered, they are deferred to --resume. status (the default) shows each schedule, its next and last firing, and the last runs Netrune recorded. --dry-run prints the units.", "examples": ["netrune workflow schedule status", "netrune workflow schedule weekly", "netrune workflow schedule daily --when 'Mon..Fri *-*-* 06:30:00'", "netrune workflow schedule weekly --remove"]},
+            "weekly": {"usage": "netrune workflow weekly [--resume]", "about": "Every long-running task: import, reachability, inventory scan, AP scan, topology scan, then over SSH a hardware refresh of every switch (Motherboard serials), AP ports from CDP/LLDP checked against MAC tables, a spanning-tree sweep, and changed-only backups, then realignment, every Excel workbook Netrune keeps (excel update: the register copies written next to the backups, and the status reports), the week's topology changes (topology changes --since 7d), the network map checked against the network (map check), and the attention queue. The SSH steps share one vault session opened before the first of them; when the vault cannot be unlocked they are DEFERRED, the attention queue lists them, and --resume runs just those.", "examples": ["netrune workflow weekly --dry-run", "netrune workflow weekly --resume"]},
+            "schedule": {"usage": "netrune workflow schedule <weekly|daily|status> [--when CALENDAR] [--remove]", "about": "Install (or --remove) a systemd user timer: weekly runs the weekly workflow (default Sun 02:00), daily runs the morning check (default every day 06:30). Persistent=true runs one the laptop missed while off as soon as it is back. Exit 3 (findings for the attention queue) counts as success, so systemd does not list such runs as failed. The weekly service may raise the Windows Hello prompt once for the SSH steps; unanswered, they are deferred to --resume. A scheduled run shows a desktop notification when it starts, just before that prompt, and when it finishes (NETRUNE_NOTIFY=0 in the unit turns them off). status (the default) shows each schedule, its next and last firing, and the last runs Netrune recorded. --dry-run prints the units.", "examples": ["netrune workflow schedule status", "netrune workflow schedule weekly", "netrune workflow schedule daily --when 'Mon..Fri *-*-* 06:30:00'", "netrune workflow schedule weekly --remove"]},
         },
     },
     "commands": {
@@ -3412,11 +3415,13 @@ HELP_TOPICS.update({
     },
     "excel": {
         "summary": "Correlate your own Excel workbooks with Netrune's inventory, and build tracker workbooks.",
-        "usage": "netrune excel <inspect|sync|export|report>",
+        "usage": "netrune excel <inspect|sync|export|report|infra|update>",
         "actions": {
             "inspect": {"usage": "netrune excel inspect <workbook.xlsx> [--sheet NAME|N[,...]] [--map 'Header=field,...'] [--fields LIST] [--refresh LIST|all] [--remarks] [--free-ips]", "about": "Report which rows match which Netrune switch and what is out of date, without writing. --free-ips also checks the unallocated addresses (pinging them), so the report shows which are free. Finds each sheet's header row and columns, matches rows by serial, base MAC, IP, or hostname, and lists conflicts and unmatched rows. --sheet picks the sheets to read by name (any case) or by number, comma-separated for several; the heading numbers every sheet.", "examples": ["netrune excel inspect ~/switches.xlsx", "netrune excel inspect ~/Assets.xlsx --sheet Switches --map 'Mgmt Addr=ip'", "netrune excel inspect ~/Assets.xlsx --sheet 2"]},
             "sync": {"usage": "netrune excel sync <workbook.xlsx> [--sheet NAME|N[,...]] [--map 'Header=field,...'] [--fields LIST] [--refresh LIST|all] [--remarks] [--free-ips [--accept-free IPS|all] [--reject-free IPS|all]] [--fill-only] [--add-missing] [--prefer serial|mac|ip|hostname] [--output PATH] [--no-shade] [--comments] [--ignore-lock] [--allow-feature-loss] (--dry-run | --confirm)", "about": "Write Netrune's current hostname, IP, manufacturer, model, serial, base MAC, and platform into the matched rows' empty or out-of-date cells (status and last_seen with --fields). --refresh FIELDS rewrites those whole columns on every matched row, even cells that already agree in another notation and even under --fill-only, and stops them voting on which switch a row is. Each written cell is shaded by confidence in five steps: green certain (serial/MAC matched), blue strong (two keys agreed, or a new row), yellow fair (one IP or name filled a blank, or a sheet serial/MAC replaced), tan weak (one IP or name overwrote a value), red doubtful (--prefer broke a conflict); a switch not seen for 30 days drops one step; --no-shade turns it off and --comments adds a note with the old value. --remarks writes one brief note per row into the Remarks/Comments/Notes column (added when missing), worded as the tech's own: what changed, Offline, Check: keys disagree, Duplicate of row N; the operator's own text is kept. --free-ips (implies --remarks) marks addresses Free to use: never while a device Netrune knows (online or offline) or one seen in the last 30 days holds it; an empty row (no hostname, serial, or MAC) is free without pinging; a row naming something Netrune never saw is pinged and, if silent, asked about under --confirm in a terminal (y: Free to use (old entry), n: Allocated, offline) or settled with --accept-free/--reject-free IPS|all. The report suggests addresses for allocation, empty rows first. A remark saying reserved/DHCP/gateway is respected, and a Free to use is replaced once the address is in use. Formula cells, other columns, and other sheets are left alone. --confirm backs the original up, saves atomically, reads the file back to verify, and records an audit event; without it nothing is written.", "examples": ["netrune excel sync ~/switches.xlsx --dry-run", "netrune excel sync ~/switches.xlsx --fields mac,serial,model --confirm", "netrune excel sync ~/Assets.xlsx --sheet Switches --refresh mac,serial --dry-run", "netrune excel sync ~/IP-Plan.xlsx --sheet 'VLAN 20' --free-ips --dry-run", "netrune excel sync ~/switches.xlsx --sheet Switches --add-missing --output ~/switches-updated.xlsx --confirm"]},
             "export": {"usage": "netrune excel export <tracker.xlsx> [--migration-rows N] [--confirm]", "about": "Write a new workbook: an Inventory table, a live Summary of formulas and a chart, and a Migration Tracker with dropdowns, lookups, and overdue highlighting. --confirm is needed only to replace an existing file, which is backed up first.", "examples": ["netrune excel export ~/network-tracker.xlsx"]},
+            "update": {"usage": "netrune excel update [--fresh] [--no-probe] [--output-dir DIR] [--forget PATH] [--dry-run]", "about": "Update every workbook Netrune keeps or wrote, in one go: the register workbooks (what excel infra update does, written next to the configuration backups) and every status workbook excel report wrote (written again in place with the same reports, the span counted back from today; the previous file is kept in excel-backups). A status workbook open in Excel is skipped, one that no longer exists is forgotten, and --forget PATH stops refreshing one. Reports written before this existed are found from the audit trail. The weekly workflow runs it. --fresh, --no-probe, and --output-dir are passed to the register update.", "examples": ["netrune excel update --dry-run", "netrune excel update", "netrune excel update --forget ~/old-report.xlsx"]},
+            "infra": {"usage": "netrune excel infra <status|learn|update|forget> ... | learn <workbook.xlsx> [--sheet NAME|N[,...]] [--confirm] | update [--fresh] [--no-probe] [--output-dir DIR] [--dry-run] | forget <name> --confirm", "about": "Netrune keeps its own copy of your register workbooks, so you never hand it the file again. learn copies a workbook's register sheets once: the leading sheets that read, from their headers, as a switch register (IP, hostname, serial/model), an AP register (IP, host name, brand/counts), or a deployment list (AP name, status, date); --sheet names them instead. update brings every learned copy up to date and writes it to the configuration backup folder (<backup dir>/<date>/<name>.xlsx and a latest <backup dir>/<name>.xlsx); the weekly workflow runs it. Switch register: matched rows filled and corrected as excel sync does (where keys disagree the row's address decides, shaded red to check), an empty address marked Free to use (or In use when a device holds or answers on it; a named but silent one is asked about in health review), new switches appended. AP register: rows matched by name, MAC, AP name pattern (location and AP number, so an old AP's row follows the AP that replaced it), or address when the AP number agrees; matched rows filled and corrected; clean-up moves a second row for one AP, a placeholder for an AP number in use, a blank row, and an AP of a controller-managed make no controller or switch has reported to the Removed APs sheet with the reason (bridges, other makes, and rows a remark marks planned or spare are kept); APs on the network but missing are appended with their uplink switch's location. Deployment list: a row whose AP is now online is marked D and dated the day Netrune first discovered it; an AP first discovered after Netrune's records began and not on the list is appended as D. A register is not a status sheet: no Offline, Last seen, or reachability notes are written (an empty address's Free to use / In use stays), and when a run cannot probe (off the site network) the last check that could stands in. First-discovered days are kept for good. Every written cell is shaded by confidence and listed, dated, on the Netrune changes sheet; both cover everything since --fresh (said once you have carried the changes into your own copy) or the last learn. status (the default) lists what Netrune keeps; forget stops keeping one.", "examples": ["netrune excel infra learn ~/Downloads/infrastructure.xlsx", "netrune excel infra learn ~/Downloads/wifi-deployment.xlsx", "netrune excel infra update --dry-run", "netrune excel infra update", "netrune excel infra update --fresh"]},
             "report": {"usage": "netrune excel report <reports.xlsx> [--report LIST] [--since 30d|12w|6m|YYYY-MM-DD|all] [--confirm]", "about": "Write a workbook of fixed-definition reports, one sheet each: active-aps, active-switches, transitions (renames, IP changes, IPs now on another device, serial/model changes, AP moves), switch-history and ap-history (every device online or offline, plus each replaced piece of hardware). Changes cover the last 30 days unless --since widens or narrows them. Each report's exact definition is written on the Report Info sheet. --confirm is needed only to replace an existing file, which is backed up first.", "examples": ["netrune excel report ~/netrune-reports.xlsx", "netrune excel report ~/aps.xlsx --report active-aps,ap-history --since all"]},
         },
     },
@@ -4547,13 +4552,22 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
 
     PACK_DEFAULT = "~/site.tgz.gpg"
 
+    def effective_backup_dir(self) -> Path:
+        """Where the device configuration backups are written: an explicit
+        NETRUNE_BACKUP_DIR, else the configured default_backup_dir (what
+        netrune-control uses), else the profile's data/backups."""
+        if os.environ.get("NETRUNE_BACKUP_DIR") or os.environ.get("NETOPS_BACKUP_DIR"):
+            return self.paths.backup_dir
+        configured = str(self.config.public.get("default_backup_dir") or "").strip()
+        return Path(os.path.expanduser(configured)) if configured else self.paths.backup_dir
+
     def profile_pack(self, rest: List[str], opts: GlobalOptions) -> int:
         """`profile pack [FILE] --confirm`: everything a new machine needs in
         one encrypted file, the same as `profile export FILE --with-state
         --with-secrets`. It carries the SNMP communities, so it is guarded
         like any other sensitive change: without --confirm it only says what
         would go in."""
-        from netops_platform.profile_bundle import BundleError, CACHE_FILES, export_bundle
+        from netops_platform.profile_bundle import BundleError, CACHE_FILES, export_bundle, state_plan
         usage = f"netrune profile pack [{self.PACK_DEFAULT}] --dry-run|--confirm"
         positional = [item for item in rest if not item.startswith("--")]
         unknown = [item for item in rest if item.startswith("--")]
@@ -4567,8 +4581,16 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             "caches": sum(1 for name in CACHE_FILES if (self.paths.cache_dir / name).is_file()),
             "memory (SQLite)": f"{database.stat().st_size // (1024 * 1024)} MiB" if database.is_file() else "none",
             "SNMP communities": "yes" if self.paths.env_file.is_file() else "none stored",
-            "SSH vault": "never (bound to this machine; run netrune vault set on the new one)",
         }
+        plan = state_plan(self.paths, self.effective_backup_dir())
+        parts["config backups"] = f"{plan['backup_files']} files from {plan['backup_dir']}"
+        parts["data files"] = f"{plan['data_files']} (register workbooks, workbook and map backups)"
+        parts["total besides memory"] = f"{plan['bytes'] // (1024 * 1024)} MiB"
+        parts["SSH vault"] = "never (bound to this machine; run netrune vault set on the new one)"
+        reasons = {"manual-backups": "manual-backups (database snapshots from before changes; the memory supersedes them)",
+                   "secrets.gpg": "named secrets (bound to this machine's sudo, like the vault)"}
+        if plan["left_out"]:
+            parts["left out"] = "; ".join(reasons.get(name, name) for name in plan["left_out"])
         if not opts.confirm:
             text = (f"Would write {target}, encrypted with a passphrase you choose:\n"
                     + "\n".join(f"  {key:<20} {value}" for key, value in parts.items())
@@ -4576,7 +4598,8 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             self.emit({"ok": True, "dry_run": True, "path": str(target), "contents": parts}, opts, text)
             return SUCCESS if opts.dry_run else CONFIRM_REQUIRED
         try:
-            manifest = export_bundle(self.paths, target, with_state=True, with_secrets=True)
+            manifest = export_bundle(self.paths, target, with_state=True, with_secrets=True,
+                                     backup_dir=self.effective_backup_dir())
         except (BundleError, OSError, ValueError) as exc:
             return self.usage_error("profile", "pack", opts, str(exc), usage, VALIDATION)
         self.state.record_audit_event("profile", "profile-pack", target=str(target), result="success",
@@ -4604,7 +4627,8 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         target = Path(positional[0]).expanduser()
         try:
             if verb == "export":
-                manifest = export_bundle(self.paths, target, with_state="--with-state" in flags, with_secrets="--with-secrets" in flags)
+                manifest = export_bundle(self.paths, target, with_state="--with-state" in flags, with_secrets="--with-secrets" in flags,
+                                         backup_dir=self.effective_backup_dir())
                 parts = [f"Exported profile '{manifest['profile']}' to {manifest['path']} ({len(manifest['files'])} files, {manifest['bytes'] // 1024} KiB)"
                          + (", encrypted" if manifest["with_secrets"] else "") + "."]
                 if not manifest["with_state"]:
@@ -4623,8 +4647,14 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         if not manifest.get("with_secrets"):
             steps.insert(1, "netrune setup local --community <community>   # or set the SNMP community another way")
         steps.append("netrune workflow morning-check # first full refresh from this machine")
+        moved = result.get("relocated") or {}
+        relocated = ""
+        if moved.get("backup_rows") or moved.get("registers") or moved.get("backup_dir"):
+            relocated = (f"\nMoved recorded paths to this machine: {moved.get('backup_rows', 0)} backup(s), "
+                         f"{moved.get('registers', 0)} register path(s)"
+                         + (f"; default_backup_dir is now {moved['backup_dir']}" if moved.get("backup_dir") else "") + ".")
         text = (f"Imported profile '{result['profile']}' from {manifest.get('source_host') or 'another machine'} "
-                f"({len(result['restored'])} files) and made it the active profile.\nNext:\n  " + "\n  ".join(steps))
+                f"({len(result['restored'])} files) and made it the active profile.{relocated}\nNext:\n  " + "\n  ".join(steps))
         self.emit({"ok": True, **result, "next_steps": steps}, opts, text)
         return SUCCESS
 
@@ -5227,6 +5257,9 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         if verb=="neighbors":
             from netops_platform.ap_neighbors import run
             return run(self, rest, opts)
+        if verb=="refresh":
+            from netops_platform.ap_refresh import run as refresh
+            return refresh(self, rest, opts)
         if verb=="moves": rows=self.state.rows("SELECT * FROM ap_move_events ORDER BY created_at DESC,id DESC LIMIT ?",(opts.limit,)); self.emit({"ok":True,"rows":rows},opts,self.render_table(rows,["created_at","ap_ip","ap_name","previous_switch_ip","previous_switch_port","current_switch_ip","current_switch_port"])); return SUCCESS
         if verb=="timeline": return self.relationship_timeline(rest[0] if rest else "ap_attachment",opts,rel_type="ap_attachment")
         if verb=="merge": return self.cmd_ap_merge(rest,opts)
@@ -6354,6 +6387,11 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             CommandSpec("excel-inspect", "Inspect Excel workbook", [tool("netrune"), "excel", "inspect", "<workbook>"], "Match a workbook's rows to Netrune switches and report what is out of date, without writing.", args=["workbook"], domain="excel", output_type="table", run_supported=False),
             CommandSpec("excel-sync", "Sync Excel workbook", [tool("netrune"), "excel", "sync", "<workbook>", "--dry-run"], "Fill and update a workbook's switch rows from Netrune's inventory. Apply explicitly in the CLI with --confirm.", writes_local=True, args=["workbook"], domain="excel", risk_level="warning", output_type="table", run_supported=False, safety_class="local-write", state_effects=["workbook file", "audit_events"]),
             CommandSpec("excel-report", "Write Excel reports", [tool("netrune"), "excel", "report", "<workbook>"], "Write active AP/switch, transition, and switch/AP history reports from Netrune's memory into one workbook.", writes_local=True, args=["workbook"], domain="excel", output_type="text", run_supported=False, safety_class="local-write", state_effects=["workbook file", "audit_events"]),
+            CommandSpec("excel-update", "Update all Excel workbooks", [tool("netrune"), "excel", "update"], "Update every workbook Netrune keeps or wrote at once: the register copies (excel infra update) and every status workbook excel report wrote. Preview with --dry-run.", read_only=False, writes_local=True, domain="excel", risk_level="warning", output_type="table", run_supported=False, safety_class="local-write", state_effects=["register workbook copies", "status workbooks", "backup folder", "ap_first_seen", "audit_events"]),
+            CommandSpec("excel-infra", "Register workbooks Netrune keeps", [tool("netrune"), "excel", "infra", "status"], "List the register workbooks Netrune keeps its own copy of (switch register, AP register, deployment list), when each was learned and updated, where the latest copy is, and how many APs have a first-discovered date.", domain="excel", output_type="table"),
+            CommandSpec("excel-infra-learn", "Learn a register workbook", [tool("netrune"), "excel", "infra", "learn", "<workbook>"], "Copy a workbook's register sheets (its leading switch register, AP register, or deployment list, read from the headers) into Netrune's profile once; from then on Netrune keeps that copy current. --confirm to replace one already learned.", read_only=False, writes_local=True, args=["workbook"], domain="excel", output_type="text", run_supported=False, safety_class="local-write", state_effects=["register workbook copy", "audit_events"]),
+            CommandSpec("excel-infra-update", "Update register workbooks", [tool("netrune"), "excel", "infra", "update"], "Bring Netrune's copies of the register workbooks up to date from the inventory (switch rows and free addresses, AP rows matched and cleaned up, new APs, deployments marked D with the day first discovered) and write a dated copy and a latest copy next to the configuration backups. Preview with --dry-run.", read_only=False, writes_local=True, domain="excel", risk_level="warning", output_type="table", run_supported=False, safety_class="local-write", state_effects=["register workbook copies", "backup folder", "ap_first_seen", "audit_events"]),
+            CommandSpec("excel-infra-forget", "Forget a register workbook", [tool("netrune"), "excel", "infra", "forget", "<name>", "--confirm"], "Stop keeping a register workbook; its last copy moves to the history folder.", read_only=False, writes_local=True, args=["name"], domain="excel", output_type="text", run_supported=False, safety_class="local-write", state_effects=["register workbook copy", "audit_events"]),
             CommandSpec("excel-export", "Export Excel tracker", [tool("netrune"), "excel", "export", "<workbook>"], "Write a new inventory, summary, and migration tracker workbook from Netrune's inventory.", writes_local=True, args=["workbook"], domain="excel", output_type="text", run_supported=False, safety_class="local-write", state_effects=["workbook file", "audit_events"]),
             CommandSpec("path-show", "Show path run", [tool("netrune"), "path", "show", "<reference>", "--vlan", "<vlan>"], "Open a path by full ID, unique prefix, endpoint/VLAN, or latest reference.", args=["reference", "vlan"], domain="path", output_type="table"),
             CommandSpec("support-bundle", "Create support bundle", [tool("netrune"), "support", "bundle"], "Create a redacted support archive without inventory, secrets, raw evidence, or backups.", writes_local=True, domain="support", output_type="table", safety_class="local-write"),
@@ -6387,6 +6425,7 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             CommandSpec("health-attention", "Health attention", [tool("netrune"), "health", "attention"], "Show health, topology, AP movement, and backup items needing review.", domain="health", output_type="table"),
             CommandSpec("health-timeline", "Health timeline", [tool("netrune"), "health", "timeline", "<target>"], "Read health state changes newest first.", args=["target"], domain="health", output_type="table"),
             CommandSpec("ap-scan", "AP scan", [tool("netrune"), "ap", "scan"], "Refresh AP inventory.", writes_local=True, domain="ap"),
+            CommandSpec("ap-refresh", "Refresh a Cisco AP", [tool("netrune"), "ap", "refresh", "<ap>"], "Restart a Cisco AP by cutting its port's power for 10 s (Cisco: shutdown; Aruba AOS-S: PoE off and on; nothing saved) under a continuous ping. Returns once it answers again; the steady watch and the controller rejoin check (up to 10 min) finish in the background. Preview here; confirmed runs stay in the CLI.", read_only=False, writes_local=True, args=["ap"], domain="ap", risk_level="config", run_supported=False),
             CommandSpec("ap-neighbors", "AP attachment from CDP/LLDP", [tool("netrune"), "ap", "neighbors", "--all"], "Read switches' CDP/LLDP neighbour tables over SSH and record which port each AP is on.", writes_local=True, domain="ap", run_supported=False),
             CommandSpec("ap-list", "AP list", [tool("netrune"), "ap", "list", "<target>"], "Search current reconciled AP inventory.", args=["target"], domain="ap", output_type="table"),
             CommandSpec("ap-controller", "Controller AP details", [tool("netrune"), "ap", "controller", "<target>"], "Show what the wireless controllers last reported per AP: model, serial, firmware, connection status, uptime, and poll time.", args=["target"], domain="ap", output_type="table"),
@@ -6652,6 +6691,7 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             "support-bundle": ["support", "bundle"], "inventory-merges": ["inventory", "merges"], "ap-merges": ["ap", "merges"],
             "vault-status": ["vault", "status"],
             "lookup-mac-registry": ["lookup", "mac", "registry", "status"],
+            "excel-infra": ["excel", "infra", "status"],
             "lookup-mac-registry-refresh": ["lookup", "mac", "registry", "refresh"],
         }
         if action in simple:
@@ -6991,6 +7031,19 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
             if not workbook: raise ValueError(f"{action} requires workbook")
             verb = action.removeprefix("excel-")
             return [tool("netrune"), "excel", verb, workbook] + (["--dry-run"] if verb == "sync" else []), True, verb != "inspect"
+        if action == "ap-refresh":
+            # Preview only: the bounce itself runs in the CLI, under its operator's eyes.
+            ap = str(args.get("ap") or target or "").strip()
+            if not ap: raise ValueError("ap-refresh requires ap")
+            return [tool("netrune"), "ap", "refresh", ap, "--dry-run"], True, False
+        if action == "excel-update":
+            return [tool("netrune"), "excel", "update", "--dry-run"], True, False
+        if action in {"excel-infra-learn", "excel-infra-update", "excel-infra-forget"}:
+            # Previews only: learning, updating, and forgetting run in the CLI.
+            verb = action.removeprefix("excel-infra-")
+            value = str(args.get("workbook" if verb == "learn" else "name") or target or "").strip()
+            if verb != "update" and not value: raise ValueError(f"{action} requires {'workbook' if verb == 'learn' else 'name'}")
+            return [tool("netrune"), "excel", "infra", verb] + ([value] if value and verb != "update" else []) + (["--dry-run"] if verb != "forget" else []), True, False
         if action == "commands-show":
             command_id = str(args.get("action") or args.get("command_id") or target or "").strip()
             if not command_id: raise ValueError("commands-show requires action")
@@ -7079,6 +7132,12 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
                 step("stp", "Sweep spanning tree and uplinks", [tool("netrune"), "topology", "stp"], needs_vault=True),
                 step("backup", "Back up changed configurations", [tool("netrune"), "backup", "run", "--all", "--skip-recent"], needs_vault=True),
                 step("coherence", "Realign memory and check database coherence", [tool("netrune"), "db", "coherence", "--realign"]),
+                # Every workbook Netrune keeps or wrote, at once: the register
+                # copies (excel infra) written next to the configuration
+                # backups, and the status reports (excel report). Local state
+                # only, so it runs even when SSH deferred; a no-op when there
+                # are none.
+                step("excel", "Update the Excel workbooks", [tool("netrune"), "excel", "update"]),
                 # The week's topology in review: what changed, then the
                 # operator's own map against what the scans just found. Both
                 # read local state only, so they run even when SSH deferred.
@@ -7133,6 +7192,16 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         started = now()
         results: List[Dict[str, Any]] = []
         stopped = False
+        # A scheduled run has no terminal: say on the desktop that it is
+        # running, so what it does next (a fingerprint prompt) has an owner.
+        schedule = next((key for key, value in self.SCHEDULES.items() if value[0] == name), name)
+        announce = desktop_notify.scheduled_run()
+        if announce:
+            about = next((value[2] for value in self.SCHEDULES.values() if value[0] == name), manifest["description"])
+            desktop_notify.notify(
+                f"Netrune {schedule} run started" + (" (resuming)" if resume else ""),
+                f"In the background: {about}."
+                + (" It may ask for your fingerprint once, to read the switches over SSH." if any(item.get("needs_vault") for item in steps) else ""))
         vault_state = "not needed"
         vault_scope = None
         for index,item in enumerate(steps,1):
@@ -7146,6 +7215,15 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
                     vault_state = "offsite"
                 else:
                     # One unlock for every SSH step, opened only when one is reached.
+                    if (announce and not self.vault_session_payload().get("active")
+                            and environment_value("NETRUNE_VAULT_DESKTOP_PROMPT", "NETOPS_VAULT_DESKTOP_PROMPT", "").lower() in {"1", "true", "yes"}):
+                        # The prompt that follows names no requester. Without
+                        # this, declining it is the right call.
+                        desktop_notify.notify(
+                            "Netrune is about to ask for your fingerprint",
+                            f"The {schedule} run needs Windows Hello once to read the switches over SSH. "
+                            f"Decline it and those steps wait for: netrune workflow {name} --resume",
+                            long=True)
                     vault_scope = self.vault_session_scope(opts, minutes=240, desktop_prompt=True)
                     opened = vault_scope.__enter__()
                     vault_state = "open" if opened or self.vault_session_payload().get("active") else "locked"
@@ -7206,6 +7284,17 @@ class App(DeviceCommandsMixin, InventoryCommandsMixin, VlanCommandsMixin, Topolo
         summary_text = headline + f" | recorded={payload['finished_at_iso']}\n" + self.render_table(results,["step","label","status","exit_code","duration_ms","on_failure","summary"])
         self.record_workflow_run(payload, resume=resume)
         self.emit(payload,opts,summary_text)
+        if announce:
+            notes = [f"{len(results) - len(deferred)} of {len(steps)} steps ran."]
+            if failed:
+                notes.append("Failed: " + ", ".join(item["id"] for item in failed) + ".")
+            if deferred:
+                notes.append(f"{len(deferred)} SSH step(s) are waiting: netrune workflow {name} --resume")
+            if any(item["status"] == "ATTENTION" for item in results):
+                notes.append("Findings: netrune health attention")
+            outcome = {"SUCCESS": "finished, nothing to report", "ATTENTION": "finished, needs a look",
+                       "PARTIAL": "finished with failures", "FAILED": "stopped early"}[status]
+            desktop_notify.notify(f"Netrune {schedule} run {outcome}", " ".join(notes), long=bool(failed or deferred))
         if name == "morning-check" and not stopped:
             # The steps ran without a terminal; the decisions they surfaced
             # are settled here, in the operator's own, while the picture is fresh.

@@ -1,5 +1,6 @@
 """Cross-module behaviour: identity, topology evidence, coherence, and the weekly workflow."""
 
+import base64
 import contextlib
 import io
 import json
@@ -220,6 +221,44 @@ class WeeklyWorkflowTest(AppTest):
         self.assertEqual(code, netops.PARTIAL)
         self.assertEqual(output.count("(DEFERRED: no switch reachable)"), 4)
         self.assertEqual(json.loads(self.app.state.get_marker("workflow_deferred:weekly"))["steps"], ["hardware", "ap-neighbors", "stp", "backup"])
+
+    def test_a_scheduled_run_announces_itself_and_the_fingerprint_prompt(self):
+        from netops_platform import desktop_notify
+        shown = []
+        fake_run = lambda command, timeout=0, opts=None: (0, json.dumps({"ok": True, "summary": "done"}), "")
+        locked = mock.patch.object(self.app, "vault_session_scope", lambda opts, minutes=30, desktop_prompt=False: contextlib.nullcontext(False))
+        heard = mock.patch.object(desktop_notify, "notify", lambda title, body, long=False: shown.append((title, body)) or True)
+        with mock.patch.object(self.app, "capture_streamed", fake_run), locked, heard, \
+                mock.patch.object(self.app, "vault_session_payload", lambda: {"active": False}), \
+                mock.patch.dict(os.environ, {"NETRUNE_NOTIFY": "1", "NETRUNE_VAULT_DESKTOP_PROMPT": "1"}):
+            self.run_cli("workflow", "weekly")
+        titles = [title for title, _ in shown]
+        self.assertEqual(titles, ["Netrune weekly run started", "Netrune is about to ask for your fingerprint",
+                                  "Netrune weekly run finished, needs a look"])
+        self.assertIn("fingerprint", shown[0][1])
+        self.assertIn("netrune workflow weekly --resume", shown[1][1])
+        self.assertIn("4 SSH step(s) are waiting: netrune workflow weekly --resume", shown[2][1])
+        # At a terminal the run is already visible; nothing is sent.
+        shown.clear()
+        with mock.patch.object(self.app, "capture_streamed", fake_run), locked, heard, \
+                mock.patch.object(self.app, "vault_session_payload", lambda: {"active": False}), \
+                mock.patch.dict(os.environ, {"NETRUNE_NOTIFY": "0", "INVOCATION_ID": "abc"}):
+            self.run_cli("workflow", "weekly")
+        self.assertEqual(shown, [])
+
+    def test_a_notification_that_cannot_be_shown_never_fails_the_run(self):
+        from netops_platform import desktop_notify
+        with mock.patch.object(desktop_notify, "toast_command", side_effect=OSError("no desktop")):
+            self.assertFalse(desktop_notify.notify("title", "body"))
+        with mock.patch.object(desktop_notify, "is_wsl", lambda: True), \
+                mock.patch.object(desktop_notify, "_powershell", lambda: "/pwsh"):
+            command = desktop_notify.toast_command("Run <started>", "a & b\n'@ $(evil)", long=True)
+        script = base64.b64decode(command[-1]).decode("utf-16-le")
+        self.assertIn("<text>Run &lt;started&gt;</text>", script)
+        self.assertIn("a &amp; b", script)
+        # Text cannot close the here-string and run as PowerShell.
+        self.assertNotIn("'@ $(evil)", script)
+        self.assertIn('duration="long"', script)
 
     def test_schedule_writes_a_persistent_timer(self):
         code, output = self.run_cli("workflow", "schedule", "weekly", "--when", "Sat *-*-* 22:00:00", "--dry-run")

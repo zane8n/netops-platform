@@ -17,6 +17,7 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | `ap-moves` | `netrune ap moves` | `read-only` | `table` | Show recorded AP attachment changes newest first. |
 | `ap-neighbors` | `netrune ap neighbors --all` | `network-read/local-write` | `log` | Read switches' CDP/LLDP neighbour tables over SSH and record which port each AP is on. |
 | `ap-on-switch` | `netrune ap on-switch '<target>'` | `read-only` | `table` | Show canonical APs attached to a switch or site. |
+| `ap-refresh` | `netrune ap refresh '<ap>'` | `config-write` | `log` | Restart a Cisco AP by cutting its port's power for 10 s (Cisco: shutdown; Aruba AOS-S: PoE off and on; nothing saved) under a continuous ping. Returns once it answers again; the steady watch and the controller rejoin check (up to 10 min) finish in the background. Preview here; confirmed runs stay in the CLI. |
 | `ap-scan` | `netrune ap scan` | `network-read/local-write` | `log` | Refresh AP inventory. |
 | `ap-timeline` | `netrune ap timeline '<target>'` | `read-only` | `table` | Show AP attachment history newest first. |
 | `ap-unjoined` | `netrune ap unjoined '<target>'` | `read-only` | `table` | List AP observations that are not joined to a controller. |
@@ -164,9 +165,14 @@ Every entry below comes from the registry used by the CLI, previews, and workflo
 | Command ID | Invocation | Safety | Output | Purpose |
 |---|---|---|---|---|
 | `excel-export` | `netrune excel export '<workbook>'` | `local-write` | `text` | Write a new inventory, summary, and migration tracker workbook from Netrune's inventory. |
+| `excel-infra` | `netrune excel infra status` | `read-only` | `table` | List the register workbooks Netrune keeps its own copy of (switch register, AP register, deployment list), when each was learned and updated, where the latest copy is, and how many APs have a first-discovered date. |
+| `excel-infra-forget` | `netrune excel infra forget '<name>' --confirm` | `config-write` | `text` | Stop keeping a register workbook; its last copy moves to the history folder. |
+| `excel-infra-learn` | `netrune excel infra learn '<workbook>'` | `config-write` | `text` | Copy a workbook's register sheets (its leading switch register, AP register, or deployment list, read from the headers) into Netrune's profile once; from then on Netrune keeps that copy current. --confirm to replace one already learned. |
+| `excel-infra-update` | `netrune excel infra update` | `config-write` | `table` | Bring Netrune's copies of the register workbooks up to date from the inventory (switch rows and free addresses, AP rows matched and cleaned up, new APs, deployments marked D with the day first discovered) and write a dated copy and a latest copy next to the configuration backups. Preview with --dry-run. |
 | `excel-inspect` | `netrune excel inspect '<workbook>'` | `read-only` | `table` | Match a workbook's rows to Netrune switches and report what is out of date, without writing. |
 | `excel-report` | `netrune excel report '<workbook>'` | `local-write` | `text` | Write active AP/switch, transition, and switch/AP history reports from Netrune's memory into one workbook. |
 | `excel-sync` | `netrune excel sync '<workbook>' --dry-run` | `local-write` | `table` | Fill and update a workbook's switch rows from Netrune's inventory. Apply explicitly in the CLI with --confirm. |
+| `excel-update` | `netrune excel update` | `config-write` | `table` | Update every workbook Netrune keeps or wrote at once: the register copies (excel infra update) and every status workbook excel report wrote. Preview with --dry-run. |
 
 ## health
 

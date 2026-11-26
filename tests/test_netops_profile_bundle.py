@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shutil
 import sqlite3
@@ -100,6 +101,63 @@ class ProfileBundleTest(unittest.TestCase):
         kept = list(layout.config_dir.glob("known_hosts.before-import-*"))
         self.assertEqual(len(kept), 1)
 
+    def test_state_carries_the_configured_backups_and_data_files_and_moves_their_recorded_paths(self):
+        base = Path(self.temp.name)
+        external = base / "network_backups"
+        (external / "2026-11-23").mkdir(parents=True)
+        (external / "2026-11-23" / "SITE-A-CORE-SW01.conf").write_text("hostname SITE-A-CORE-SW01\n")
+        data = self.old / "data"
+        (data / "registers" / "history").mkdir(parents=True)
+        (data / "registers" / "Site A.xlsx").write_text("workbook")
+        (data / "registers" / "history" / "Site A-20261121.xlsx").write_text("older")
+        (data / "map-backups").mkdir()
+        (data / "map-backups" / "network-map-1.txt").write_text("map")
+        (data / "manual-backups" / "before-x").mkdir(parents=True)
+        (data / "manual-backups" / "before-x" / "netrune.sqlite3").write_text("snapshot")
+        (data / "secrets.gpg").write_text("bound to this machine")
+        shutil.rmtree(data / "backups")
+        (self.old / "config" / "netsnmp.conf").write_text(f"cisco_wlc_ap_name_prefix=SITEA\ndefault_backup_dir={external}\n")
+        con = sqlite3.connect(self.paths.sqlite_db)
+        con.execute("CREATE TABLE backup_history(id INTEGER PRIMARY KEY, path TEXT)")
+        con.execute("INSERT INTO backup_history(path) VALUES (?), (?)",
+                    (str(external / "2026-11-23" / "SITE-A-CORE-SW01.conf"), "/elsewhere/kept.conf"))
+        con.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT)")
+        registry = {"registers": {"site-a": {"file": str(data / "registers" / "Site A.xlsx"), "sheets": ["APs"]}}}
+        con.execute("INSERT INTO schema_meta VALUES ('marker:excel_registers', ?)", (json.dumps(registry),))
+        con.commit()
+        con.close()
+        self.paths.data_dir = data
+
+        plan = profile_bundle.state_plan(self.paths, external)
+        self.assertEqual(plan["backup_files"], 1)
+        self.assertEqual(plan["data_files"], 3)
+        self.assertEqual(plan["left_out"], ["manual-backups", "secrets.gpg"])
+
+        bundle = base / "site-a.tgz"
+        manifest = profile_bundle.export_bundle(self.paths, bundle, with_state=True, backup_dir=external)
+        self.assertIn("data/backups/2026-11-23/SITE-A-CORE-SW01.conf", manifest["files"])
+        self.assertIn("data/registers/history/Site A-20261121.xlsx", manifest["files"])
+        self.assertIn("data/map-backups/network-map-1.txt", manifest["files"])
+        self.assertFalse(any("manual-backups" in name or "secrets.gpg" in name for name in manifest["files"]))
+
+        result = profile_bundle.import_bundle(self.store, bundle, as_name="moved")
+        layout = self.store.layout("moved")
+        restored = layout.data_dir / "backups" / "2026-11-23" / "SITE-A-CORE-SW01.conf"
+        self.assertTrue(restored.is_file())
+        self.assertTrue((layout.data_dir / "registers" / "Site A.xlsx").is_file())
+        self.assertEqual(result["relocated"]["backup_rows"], 1)
+        self.assertEqual(result["relocated"]["registers"], 1)
+        con = sqlite3.connect(layout.state_dir / "netrune.sqlite3")
+        paths = [row[0] for row in con.execute("SELECT path FROM backup_history ORDER BY id")]
+        self.assertEqual(paths, [str(restored), "/elsewhere/kept.conf"])
+        moved = json.loads(con.execute("SELECT value FROM schema_meta WHERE key='marker:excel_registers'").fetchone()[0])
+        con.close()
+        self.assertEqual(moved["registers"]["site-a"]["file"], str(layout.data_dir / "registers" / "Site A.xlsx"))
+        self.assertEqual(moved["registers"]["site-a"]["sheets"], ["APs"])
+        conf = (layout.config_dir / "netsnmp.conf").read_text()
+        self.assertIn(f"default_backup_dir={layout.data_dir / 'backups'}", conf)
+        self.assertIn("cisco_wlc_ap_name_prefix=SITEA", conf)
+
     def test_entries_that_would_escape_the_profile_are_refused(self):
         bundle = Path(self.temp.name) / "evil.tgz"
         with tarfile.open(bundle, "w:gz") as tar:
@@ -146,6 +204,7 @@ class ProfilePackCommandTest(unittest.TestCase):
         self.assertEqual(code, self.netops.CONFIRM_REQUIRED, output)
         self.assertIn("Re-run with --confirm", output)
         self.assertIn("SNMP communities", output)
+        self.assertIn("config backups", output)
         self.assertFalse(self.bundle.exists())
         if not shutil.which("gpg"):
             self.skipTest("gpg not installed")
